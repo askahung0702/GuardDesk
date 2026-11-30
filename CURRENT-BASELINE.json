@@ -1,6 +1,10 @@
 {
   "format": 1,
   "designation": "upstream_internal_reference_not_public_binary_release",
+  "standalone_agent_removal": {
+    "version": "20261130-003",
+    "receipt": "provenance/agent-removal-baseline-20261130-003.json"
+  },
   "version": "0.4.122",
   "revision": "001",
   "artifact": {

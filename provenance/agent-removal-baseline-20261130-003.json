@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "component": "standalone_agent_removal",
+  "version": "20261130-003",
+  "accepted_on": "2026-11-30",
+  "upstream_source_revision": 1792,
+  "source_tag": "agent-remove-20261130-003",
+  "upstream_artifact_sha256": "921de504a2cced1d601ee4fa08b0f55b6d90502b8996cb513d4977211f28b0cb",
+  "public_binary_release": false,
+  "public_source_tests_passed": 58
+}

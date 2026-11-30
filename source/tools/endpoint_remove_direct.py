@@ -1,8 +1,5 @@
-"""Explicit no-backup test-Agent removal. Fixed roots; no old code execution.
-
-Quiesce startup sources and owned processes before opening Agent data or user
-hives. No backup/hash/copy phase. A small result report is the only retained log.
-"""
+"""Fixed-scope Agent removal with no full backup or execution of installed code."""
+import ctypes
 import json,os,re,subprocess,sys,time,uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,7 +14,9 @@ class DirectFiles(Files):
         try:
             with super().handle(path,delete=delete) as result:yield result
         except OSError as exc:
-            if not exc.filename:exc.filename=str(path)
+            # A message-only CleanupError has no errno. Assigning filename
+            # would replace its actual diagnosis with "[Errno None] None".
+            if exc.errno is not None and not exc.filename:exc.filename=str(path)
             raise
 
 
@@ -75,6 +74,9 @@ class Windows(reset.Windows):
         from guarddesk.native_installer import system_query_scope
         with system_query_scope():return reset.process_pass(self.files.images,terminate,self.process_roots)
 
+    def delete_stopped_service(self):
+        self.service.action(self.saved_service, 'delete')
+
     def quiesce(self,tasks,report):
         # Remove verified tasks first so they cannot restart any stopped worker.
         self.stop_tasks(tasks,report)
@@ -85,10 +87,62 @@ class Windows(reset.Windows):
                 report['service_stop_timed_out']=True
                 report['stopped_processes'].extend(self.processes(True))
                 self.service.action(self.saved_service,'stop')
-            self.service.action(self.saved_service,'delete')
+            self.delete_stopped_service()
             report['service_removed']='GuardDeskRemote'
         report['stopped_processes'].extend(self.processes(True))
         if self.processes(False):raise CleanupError('OWNED_PROCESS_STILL_RUNNING')
+
+
+class StandaloneWindows(Windows):
+    def new_control_archive(self, report):
+        from tools.removal_control_records import archive_directory
+        return archive_directory(self, report)
+
+    def prepare_control_records(self, profiles, report, preview):
+        from tools.removal_control_records import preserve
+        preserve(self, profiles, report, preview=preview)
+
+    def check_control_changes(self, profiles, report):
+        # Processes have stopped. Pick up final writes and verify the records
+        # outside the deletion scope before removing any Agent files.
+        self.prepare_control_records(profiles, report, preview=False)
+
+    def delete_stopped_service(self):
+        from guarddesk.remote_service import NAME
+        from guarddesk.update_native import system_tool
+
+        # Keep this validated service object alive while sc.exe opens it by name.
+        # SCM cannot recycle the name until both handles have been closed.
+        with self.service.opened(0x0005, missing=True) as handle:  # query config and status
+            if not handle:
+                return
+            current = self.service.read(handle, allow_disabled=True)
+            if current != self.saved_service or not owned_service(current, self.program):
+                raise CleanupError('FOREIGN_SERVICE_PRESERVED')
+            if self.service.state(handle).state != 1:  # SERVICE_STOPPED
+                raise CleanupError('SERVICE_NOT_STOPPED')
+            sc = system_tool('sc.exe')
+            status = subprocess.run([sc, 'delete', NAME], cwd=Path(sc).parent,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                    creationflags=subprocess.CREATE_NO_WINDOW).returncode
+            if status not in (0, 1072):  # ERROR_SERVICE_MARKED_FOR_DELETE
+                raise ctypes.WinError(status)
+
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                current = self.service.query()
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) != 1072:
+                    raise
+            else:
+                if current is None:  # SCM returned ERROR_SERVICE_DOES_NOT_EXIST
+                    return
+                if current != self.saved_service:
+                    raise CleanupError('FOREIGN_SERVICE_PRESERVED')
+            if time.monotonic() >= deadline:
+                raise CleanupError('SERVICE_DELETE_PENDING: close service management windows and retry')
+            time.sleep(0.25)
 
 
 def execute(platform,remove,progress=print):
@@ -112,15 +166,19 @@ def execute(platform,remove,progress=print):
     tasks=platform.tasks(report)
     if report['preserved_external_tasks']:raise CleanupError('NONSTANDARD_AGENT_TASK_ACTION_PRESERVED')
     report['tasks_to_remove']=[n for n,_ in tasks]
+    prepare = getattr(platform, 'prepare_control_records', None)
+    if prepare:
+        report['phase'] = 'prepare_control_records'
+        if remove:
+            progress('Checking control recovery records before stopping the Agent...', flush=True)
+        prepare(profiles, report, preview=not remove)
     if not remove:
         report['processes_to_stop']=platform.processes(False)
         report['result']='REMOVAL_PREVIEW';return report
     report['phase']='stop_owned_agent';report['company_changed']=True
     progress('1/4 Stop GuardDesk startup sources and processes...',flush=True)
     platform.quiesce(tasks,report)
-    # An uninstall must not strand machine policy changes. This explicit test
-    # reset never executes an old/quarantined binary or guesses a baseline.
-    report['phase']='check_control_changes'
+    report['phase']='verify_control_records' if prepare else 'check_control_changes'
     checker=getattr(platform,'check_control_changes',None)
     if checker:checker(profiles,report)
     else:control_changes(platform,profiles,report)
@@ -170,8 +228,8 @@ def main():
     if not is_admin():print('ADMIN_REQUIRED');return 3
     platform=None
     try:
-        platform=Windows()
         with machine_instance('native-installer-machine','all-devices'):
+            platform=StandaloneWindows()
             result=execute(platform,args==['--remove-agent'])
     except (Exception,KeyboardInterrupt) as exc:
         result=dict(getattr(platform,'last_result',{}))
@@ -182,6 +240,10 @@ def main():
     path=Path(sys.executable).parent/('Agent-Direct-Removal-'+uuid.uuid4().hex+'.json')
     path.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
     print('Result='+result['result']);print('Report='+str(path))
+    if result.get('control_archive'):
+        print('Windows control settings retained. Control records: '+result['control_archive'])
+    if result['result']=='REMOVAL_INCOMPLETE' and result.get('control_archive_candidate'):
+        print('Control archive destination: '+result['control_archive_candidate'])
     if result.get('message'):print(result['message'])
     return 0 if result['result'] in ('REMOVAL_PREVIEW','AGENT_REMOVED_NO_BACKUP') else 1
 

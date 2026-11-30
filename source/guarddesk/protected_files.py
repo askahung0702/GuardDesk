@@ -28,10 +28,12 @@ def assert_quiescent(root,include_install=True):
             raise JournalStateError('journal_in_progress')
 
 class ProtectedFiles:
-    def protect(self,path,create=False):
+    def protect(self,path,create=False,*,exist_ok=True):
         from ctypes import wintypes as w
         path=packages.plain(path)
-        if path.exists() and create:
+        # Exclusive creation goes straight to CreateDirectoryW. Never adopt
+        # an existing directory, even if it happens to pass protected_tree.
+        if create and exist_ok and path.exists():
             protected_tree(path,recursive=False);return
         if create:
             from .source_permissions import WindowsSecurity,TRUSTED_INSTALLER,SYSTEM,ADMINISTRATORS,WRITE_SOURCE,NON_GRANTING
