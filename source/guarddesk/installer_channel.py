@@ -75,7 +75,8 @@ class Receiver:
 
 def connect(name):
     kernel = api()
-    handle = kernel.CreateFileW(pipe_name(name), 0x40000000, 0, None, 3, 0, None)
+    # The ordinary-user diagnostics server must never impersonate the elevated client.
+    handle = kernel.CreateFileW(pipe_name(name), 0x40000000, 0, None, 3, 0x00100000, None)  # SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS
     if handle == ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
     return kernel, handle
 

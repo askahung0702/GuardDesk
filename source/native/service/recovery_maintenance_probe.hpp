@@ -17,7 +17,8 @@ inline int recovery_maintenance_probe(const std::filesystem::path& root){
         bool absent=false;try{Store missing(root,did,true);}catch(...){absent=true;}
         check(absent && std::filesystem::is_empty(root));
         Store state(root,did);
-        for(unsigned i=0;i<4;++i)failure(state.record,27,now());state.save();
+        // Simulate an already fenced v1 endpoint. Only a reviewed reset may clear its hold.
+        for(unsigned i=0;i<3;++i)failure(state.record,27,now());hold(state.record,exhausted,27,now());state.save();
         check(state.record.hold==exhausted && state.record.attempts==3);
         {Store reader(root,did,true);check(reader.record.sequence==state.record.sequence && !reader.security_marker());
             bool refused=false;try{reader.save();}catch(...){refused=true;}check(refused);}
@@ -26,6 +27,7 @@ inline int recovery_maintenance_probe(const std::filesystem::path& root){
         Gate gate;reviewed_reset(state,gate,false);
         check(gate.type==SERVICE_AUTO_START && gate.disables==1 && gate.enables==1 && state.record.hold==none &&
             state.record.attempts==0 && state.record.phase==idle && state.record.first_error==27 && state.record.last_error==27);
+        check(state.record.schedule.delay_ms==1800000 && state.record.schedule.stage==4);
         std::array<unsigned char,32> raw{};std::memcpy(raw.data(),"GDS1",4);const DWORD code=225;std::memcpy(raw.data()+4,&code,4);
         std::memcpy(raw.data()+8,"ee5138c901b7ad6898b27c94",24);
         {std::ofstream file(root/L"service-security-hold.bin",std::ios::binary);file.write(reinterpret_cast<const char*>(raw.data()),32);check(file.good());}

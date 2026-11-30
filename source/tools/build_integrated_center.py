@@ -18,7 +18,12 @@ from tools.offline_build_guard import guarded_main
 
 @guarded_main
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--version',required=True);p.add_argument('--cohort',type=Path,required=True);p.add_argument('--service',type=Path,required=True);p.add_argument('--notices',type=Path,required=True);p.add_argument('--tests',type=Path,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--version',required=True);p.add_argument('--cohort',type=Path,required=True);p.add_argument('--service',type=Path,required=True);p.add_argument('--notices',type=Path,required=True);p.add_argument('--tests',type=Path,required=True)
+    p.add_argument('--signing-certificate', type=Path)
+    p.add_argument('--publisher-sha256')
+    a=p.parse_args()
+    if bool(a.signing_certificate) != bool(a.publisher_sha256):
+        p.error('Provide both --signing-certificate and --publisher-sha256')
     if S.name!='remote-next-src':raise ValueError('Use the isolated development source')
     from guarddesk.update_packages import version,MAX_ZIP,MAX_TOTAL,MAX_FILES,safe_name
     from guarddesk import __version__
@@ -47,10 +52,30 @@ def main():
     for name in ('guarddesk/__init__.py','guarddesk/static/index.html'):
         file=F/name;text=file.read_text(encoding='utf-8');assert __version__ in text;file.write_text(text.replace(__version__,a.version),encoding='utf-8')
     flag=F/'guarddesk/machine_service.py';text=flag.read_text();assert text.count('ENABLED = False')==1;flag.write_text(text.replace('ENABLED = False','ENABLED = True'),encoding='utf-8')
-    frozen=pins(F);write(F/'SOURCE-RECEIPT.json',{'source':str(S),'files':before,'frozen':frozen,'build_overrides':['version stamps','full machine-service build flag'],'remote_only_trial':False})
+    overrides=['version stamps','full machine-service build flag']
+    if a.signing_certificate:
+        mode=F/'guarddesk/mis_onefile.py'
+        template=mode.read_text(encoding='utf-8')
+        if template.count('FIXED_SIGNED_TEMPLATE = False') != 1:
+            raise ValueError('Missing signed MIS build setting')
+        mode.write_text(template.replace('FIXED_SIGNED_TEMPLATE = False','FIXED_SIGNED_TEMPLATE = True'),encoding='utf-8')
+        overrides.append('immutable signed MIS download')
+    frozen=pins(F);write(F/'SOURCE-RECEIPT.json',{'source':str(S),'files':before,'frozen':frozen,'build_overrides':overrides,'remote_only_trial':False})
     report={'passed':False,'version':a.version,'source':str(F),'cohort':cohort['build_id'],'dependencies':dependencies,'source_review_sha256':sha(test_path),'native_receipts':{nr.name:sha(nr),wr.name:sha(wr)},'service_receipt':str(V/'receipt.json'),'installed':False,'published':False,'deployable':False,'stages':[]}
     log=B/'build.log'
     try:
+        signer=None
+        if a.signing_certificate:
+            sys.path.insert(0,str(R/'dev'))
+            from internal_signing import InternalSigner
+            from signed_management import signed_cohort,sign_product
+            signer=InternalSigner(a.signing_certificate,a.publisher_sha256)
+            signed_root=B/'signed-cohort'
+            signed_manifest,native_signatures=signed_cohort(C,signed_root,signer)
+            report['signatures']={'publisher_sha256':signer.publisher,'timestamped':False,
+                                  'unsigned_cohort':cohort['build_id'],'native':native_signatures}
+            C,cohort=signed_root,signed_manifest
+            report['cohort']=cohort['build_id']
         env=os.environ.copy();env.update(PYTHONNOUSERSITE='1',PYTHONPATH=str(F),GUARDDESK_REMOTE_COHORT_ROOT=str(C),GUARDDESK_REMOTE_NOTICES_ROOT=str(N),GUARDDESK_REMOTE_SERVICE_ROOT=str(V),PYINSTALLER_CONFIG_DIR=str(B/'cache'))
         with log.open('x',encoding='utf-8') as out:
             for role,spec in (('MIS','GuardDeskMIS.spec'),('product','GuardDesk.spec')):
@@ -58,6 +83,9 @@ def main():
                 result=subprocess.run([sys.executable,'-X','utf8','-m','PyInstaller','--clean','--noconfirm','--distpath',str(B/role),'--workpath',str(B/(role+'-work')),str(F/'tools'/spec)],cwd=F,env=env,stdout=out,stderr=subprocess.STDOUT,timeout=900)
                 report['stages'].append({'role':role,'exit':result.returncode})
                 if result.returncode:raise ValueError('Build failed; keep log, do not use an old executable')
+                if signer and role=='MIS':
+                    mis=B/'MIS/GuardDeskMIS.exe'
+                    report['signatures']['MIS']=signer.sign_build_file(mis,sha(mis))
         from PyInstaller.archive.readers import CArchiveReader
         A=B/'product/GuardDesk';mis=B/'MIS/GuardDeskMIS.exe';verified={}
         for name,exe in [('MIS',mis),('console',A/'GuardDesk.exe'),('agent',A/'GuardDeskAgent.exe'),('viewer',A/'_internal/GuardDeskRemote.exe')]:
@@ -77,10 +105,12 @@ def main():
         assert 'guarddesk.service_recovery' in verified['agent']
         assert sha(A/'_internal/GuardDeskService.exe')==service['sha256'] and sha(A/'_internal/GuardDeskMIS.exe')==sha(mis)
         validate_layout(A);assert read_cohort(A)['build_id']==cohort['build_id']
+        if signer:
+            report['signatures']['product']=sign_product(A,signer,service['sha256'],F,cohort,report['signatures']['MIS'])
         files={q.relative_to(A).as_posix():{'sha256':sha(q),'bytes':q.stat().st_size} for q in A.rglob('*') if q.is_file()}
         for name in files:safe_name(name)
         from guarddesk.endpoint_payload import project,entry
-        projection,overrides=project(A,{n:v['sha256'] for n,v in files.items()});preview=B/'unsigned-endpoint-review-only.zip'
+        projection,overrides=project(A,{n:v['sha256'] for n,v in files.items()});preview=B/('signed-endpoint-review-only.zip' if signer else 'unsigned-endpoint-review-only.zip')
         with zipfile.ZipFile(preview,'x',zipfile.ZIP_DEFLATED) as z:
             for name,wanted in sorted(projection.items()):
                 digest=hashlib.sha256()

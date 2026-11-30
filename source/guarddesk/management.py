@@ -132,7 +132,7 @@ class ControlPlane:
         groups=[]
         for group in self.groups.values():
             members=[d for d in devices if group['id'] in [g['id'] for g in self.chain(d.get('group_id'))]]
-            groups.append({**group,'path':[g['name'] for g in self.chain(group['id'])],'device_count':len(members),'online_count':sum(d.get('status')=='online' for d in members)})
+            groups.append({**group,'path':[g['name'] for g in self.chain(group['id'])],'device_count':len(members),'online_count':sum(d.get('availability',d.get('status'))=='online' for d in members)})
         sets=[]
         for policy in self.sets.values():sets.append({**policy,'assignment_count':sum(a['set_id']==policy['id'] for a in self.assignments),'user_compatible':policy_keys(policy)<=USER_KEYS})
         assignments=[]

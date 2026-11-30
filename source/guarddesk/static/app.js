@@ -16,7 +16,21 @@ Object.assign(kinds,{'file.copy_candidate':'可能複製（讀寫關聯）','fil
 let user, state, events = {items:[],total:0}, page = 'overview', offset = 0, search = '', severity = '', busy = false, toastTimer;
 const date = t => new Date(t * 1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false});
 const relative = t => { const seconds = Math.max(0,Math.floor(Date.now()/1000-t)); return seconds<60 ? '剛剛' : seconds<3600 ? `${Math.floor(seconds/60)} 分鐘前` : seconds<86400 ? `${Math.floor(seconds/3600)} 小時前` : date(t); };
-const status = d => `<span class="badge ${d.status==='online'?'good':d.status==='revoked'?'revoked':''}">${{online:'● 上線',offline:'○ 離線',revoked:'已撤銷'}[d.status]}</span>`;
+const availability = d => d.revoked || d.status==='revoked' ? 'revoked' : (d.availability || d.status);
+function status(d, showActionTime=false) {
+  const key=availability(d);
+  const label={online:'● 上線',partial:'◐ 部分連線',offline:'○ 離線',revoked:'已撤銷',
+    quarantined:'主程式已被 Defender 隔離',restored_pending:'主程式已還原，等待服務與心跳恢復'}[key] || '未知';
+  const css={online:'good',partial:'warning',quarantined:'critical',restored_pending:'warning',revoked:'revoked'}[key] || '';
+  let html=`<span class="badge ${css}">${label}</span>`;
+  if(showActionTime && d.defender_incident){
+    const incident=d.defender_incident;
+    if(key==='quarantined' && incident.quarantined_at) html+=`<small>隔離於 ${date(incident.quarantined_at)}</small>`;
+    const restored=incident.last_restore_seen_at || incident.restored_at;
+    if(key==='restored_pending' && restored) html+=`<small>還原於 ${date(restored)}</small>`;
+  }
+  return html;
+}
 const level = s => `<span class="badge ${s==='info'?'good':s}">${{info:'一般',warning:'注意',critical:'高風險'}[s] || esc(s)}</span>`;
 function toast(message) { $('#toast').textContent=message; $('#toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>$('#toast').hidden=true,6500); }
 async function api(path, body, signal) {
@@ -37,17 +51,27 @@ function card(title,subtitle,body,action='') { return `<section class="card"><di
 function empty(title,text) { return `<div class="empty"><strong>${title}</strong>${text}</div>`; }
 function deviceTable(devices, compact=false) {
   if (!devices.length) return empty('尚未註冊端點','下載端點安裝包，交給同事解壓並執行 Setup-Endpoint.cmd。');
-  return `<div class="table-wrap"><table><thead><tr><th>端點名稱</th><th>狀態</th><th>策略版本</th>${compact?'':'<th>最後心跳</th>'}<th></th></tr></thead><tbody>${devices.map(d=>`<tr><td><strong>${esc(d.name)}</strong></td><td>${status(d)}</td><td><span class="badge ${d.policy_received?'good':'warning'}">v${d.policy_version}</span><small>${d.policy_received?'已接收':'待接收 v'+(d.expected_version||state.generation)}</small></td>${compact?'':`<td>${esc(relative(d.last_seen))}<small>${date(d.last_seen)}</small></td>`}<td><button class="text-button" data-action="device" data-id="${esc(d.id)}">查看 →</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>端點名稱</th><th>狀態</th><th>策略版本</th>${compact?'':'<th>最後心跳</th>'}<th></th></tr></thead><tbody>${devices.map(d=>`<tr><td><strong>${esc(d.name)}</strong></td><td>${status(d,true)}</td><td><span class="badge ${d.policy_received?'good':'warning'}">v${d.policy_version}</span><small>${d.policy_received?'已接收':'待接收 v'+(d.expected_version||state.generation)}</small></td>${compact?'':`<td>${esc(relative(d.last_seen))}<small>${date(d.last_seen)}</small></td>`}<td><button class="text-button" data-action="device" data-id="${esc(d.id)}">查看 →</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function timeline(items) {
   if (!items.length) return empty('尚無事件','Agent 連線後，檔案活動會顯示在這裡。');
   return `<div class="timeline">${items.map(e=>`<div class="event-line"><span class="event-dot">${e.severity==='critical'?'!':'↗'}</span><div><strong>${esc(kinds[e.kind]||e.kind)}</strong><p>${esc(e.device_name)}${e.details.path?' · '+esc(e.details.path):''}</p></div><time>${esc(relative(e.received))}</time></div>`).join('')}</div>`;
 }
 function overview() {
-  const active=state.devices.filter(d=>!d.revoked), online=active.filter(d=>d.status==='online'), synced=active.filter(d=>d.policy_received).length;
+  const active=state.devices.filter(d=>availability(d)!=='revoked'), synced=active.filter(d=>d.policy_received).length;
+  const counts={online:0,partial:0,offline:0,quarantined:0,restored_pending:0};
+  for(const device of active){
+    const key=availability(device);
+    if(Object.hasOwn(counts,key)) counts[key]++;
+  }
+  const availabilitySummary=[
+    `<span class="good">${counts.online} 台上線</span>`, `${counts.partial} 台部分連線`, `${counts.offline} 台離線`
+  ];
+  if(counts.quarantined) availabilitySummary.push(`${counts.quarantined} 台主程式已隔離`);
+  if(counts.restored_pending) availabilitySummary.push(`${counts.restored_pending} 台已還原待恢復`);
   return heading('SECURITY OVERVIEW','安全總覽','掌握端點連線、策略同步與檔案活動。',enrollButton())+
-    `<div class="stats"><div class="stat"><div class="stat-top">已納管端點<span class="stat-icon">▣</span></div><div class="stat-value">${active.length}</div><small><span class="good">${online.length} 台上線</span> · ${active.length-online.length} 台離線</small></div><div class="stat"><div class="stat-top">策略接收率<span class="stat-icon">⌘</span></div><div class="stat-value">${active.length?Math.round(synced/active.length*100):0}<small>%</small></div><small>${synced} / ${active.length} 台已接收目前有效設定</small></div><div class="stat"><div class="stat-top">近 24 小時警示<span class="stat-icon">◉</span></div><div class="stat-value">${state.stats.alerts_today}</div><small class="warn">含策略異動與外發風險紀錄</small></div><div class="stat"><div class="stat-top">受控外發阻擋<span class="stat-icon">◇</span></div><div class="stat-value">${state.stats.blocked}</div><small>自系統啟用以來累計</small></div></div>`+
-    `<div class="grid">${card('端點狀態','每 30 秒心跳 · 90 秒未回報視為離線',deviceTable(state.devices.slice(0,5),true),'<button class="text-button" data-action="go" data-page="devices">查看全部 →</button>')}${card('全域預設摘要',`全域策略 · v${state.policy.version}`,`<div class="card-body"><div class="policy-summary"><div class="policy-shield">◇</div><div><h3>${state.policy.body.mode==='enforce'?'受控外發阻擋模式':'觀察模式'}</h3><p>${state.policy.body.mode==='enforce'?'命中規則時，外發指令停止寫入':'命中規則仍允許外發，留下風險紀錄'}</p></div></div><div class="key-row"><span>受控外發入口</span><strong>${state.policy.body.allow_export?'開放':'禁止'}</strong></div><div class="key-row"><span>敏感字詞 / 副檔名</span><strong>${state.policy.body.keywords.length} / ${state.policy.body.blocked_extensions.length} 項</strong></div><div class="key-row"><span>最後發布</span><strong>${date(state.policy.created)}</strong></div><button class="text-button" data-action="go" data-page="policy">查看策略設定 →</button></div>`)}</div>`+
+    `<div class="stats"><div class="stat"><div class="stat-top">已納管端點<span class="stat-icon">▣</span></div><div class="stat-value">${active.length}</div><small>${availabilitySummary.join(' · ')}</small></div><div class="stat"><div class="stat-top">策略接收率<span class="stat-icon">⌘</span></div><div class="stat-value">${active.length?Math.round(synced/active.length*100):0}<small>%</small></div><small>${synced} / ${active.length} 台已接收目前有效設定</small></div><div class="stat"><div class="stat-top">近 24 小時警示<span class="stat-icon">◉</span></div><div class="stat-value">${state.stats.alerts_today}</div><small class="warn">含策略異動與外發風險紀錄</small></div><div class="stat"><div class="stat-top">受控外發阻擋<span class="stat-icon">◇</span></div><div class="stat-value">${state.stats.blocked}</div><small>自系統啟用以來累計</small></div></div>`+
+    `<div class="grid">${card('端點狀態','一般心跳逾時但近 90 秒仍有元件聯絡時，顯示部分連線',deviceTable(state.devices.slice(0,5),true),'<button class="text-button" data-action="go" data-page="devices">查看全部 →</button>')}${card('全域預設摘要',`全域策略 · v${state.policy.version}`,`<div class="card-body"><div class="policy-summary"><div class="policy-shield">◇</div><div><h3>${state.policy.body.mode==='enforce'?'受控外發阻擋模式':'觀察模式'}</h3><p>${state.policy.body.mode==='enforce'?'命中規則時，外發指令停止寫入':'命中規則仍允許外發，留下風險紀錄'}</p></div></div><div class="key-row"><span>受控外發入口</span><strong>${state.policy.body.allow_export?'開放':'禁止'}</strong></div><div class="key-row"><span>敏感字詞 / 副檔名</span><strong>${state.policy.body.keywords.length} / ${state.policy.body.blocked_extensions.length} 項</strong></div><div class="key-row"><span>最後發布</span><strong>${date(state.policy.created)}</strong></div><button class="text-button" data-action="go" data-page="policy">查看策略設定 →</button></div>`)}</div>`+
     `<div class="grid">${card('最近安全事件','依管理中心接收時間排序',timeline(events.items.slice(0,5)),'<button class="text-button" data-action="go" data-page="audit">開啟稽核紀錄 →</button>')}${card('事件概況',`最近 ${events.items.length} 筆已載入事件`, `<div class="card-body">${['info','warning','critical'].map(s=>{const count=events.items.filter(e=>e.severity===s).length;return `<div class="bar-row"><span>${{info:'一般事件',warning:'注意事件',critical:'高風險事件'}[s]}</span><progress max="${Math.max(events.items.length,1)}" value="${count}"></progress><b>${count}</b></div>`;}).join('')}<div class="key-row"><span>稽核事件總數</span><strong>${state.stats.events}</strong></div><button class="text-button" data-action="integrity">驗證稽核鏈完整性 →</button></div>`)}</div>`+
     '<div class="notice"><strong>目前保護範圍：</strong>已加入 USB 儲存策略、Windows 檔案事件、Chrome／Edge 網址稽核及上傳限速。需在端點完成原生控制安裝；0.4.12 一般網頁日誌免擴充，網站限速仍需擴充／代理；收集器實際狀態見端點明細。</div>';
 }

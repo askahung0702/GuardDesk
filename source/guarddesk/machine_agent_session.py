@@ -171,7 +171,7 @@ def serve_session(bootstrap,session,stop,request,remote_factory=None,retry_secon
         try:
             while not stop.wait(.5):
                 try:request('/local/status',{},timeout=1,parent=bootstrap['parent'],generation=bootstrap['generation'])
-                except TimeoutError:pass
+                except (TimeoutError,MemoryError):pass
                 except (OSError,ValueError,ConnectionError):stop.set();return
                 stop.wait(2)
         finally:collector_stop.set()
@@ -191,7 +191,7 @@ def serve_session(bootstrap,session,stop,request,remote_factory=None,retry_secon
                 collector_stop.clear()
                 if stop.is_set():break
                 run_agent(path,collector_stop,managed_session=True,managed_remote=remote)
-            except (OSError,ValueError,sqlite3.Error):
+            except (OSError,ValueError,sqlite3.Error,MemoryError):
                 # Do not print private paths/config or loop without backoff.
                 # The remote component still requires normal user consent.
                 pass

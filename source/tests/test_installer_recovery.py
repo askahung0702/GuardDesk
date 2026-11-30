@@ -46,7 +46,7 @@ class InstallerDiagnosticsTest(unittest.TestCase):
             config=Path(temp)/'config.json';config.write_text(json.dumps({'device_id':'d'*24,'token':'PRIVATE-FIXTURE'}))
             receiver=Receiver();self.addCleanup(receiver.close)
             report=usb.diagnostic(1,'Access is denied')
-            with patch('guarddesk.windows_privilege.is_admin',return_value=True),patch.object(usb.sys,'frozen',True,create=True),patch.object(usb,'run_native',return_value=report) as run:
+            with patch('guarddesk.windows_privilege.is_admin',return_value=True),patch('guarddesk.installer_trust.require_staged_runtime'),patch.object(usb,'run_native',return_value=report) as run:
                 self.assertEqual(usb.helper(config,'Install',receiver.name),1)
                 self.assertEqual(run.call_args.args,(config.resolve(),'Install',Path(sys.executable).resolve().parent))
             self.assertEqual(receiver.poll(),report)
@@ -94,33 +94,10 @@ class InstallerDiagnosticsTest(unittest.TestCase):
             self.assertNotEqual(report['exit_code'],0,report)
             self.assertEqual(report['code'],'script_policy',report)
 
-    @unittest.skipUnless(os.name=='nt','Windows PowerShell 5.1')
-    def test_worker_health_checks_version_time_and_exact_owned_pid(self):
-        code=r'''
-$ErrorActionPreference='Stop'
-$tokens=$null;$errors=$null
-$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:GUARDDESK_INSTALL_TEST_SCRIPT,[ref]$tokens,[ref]$errors)
-if($errors.Count){throw ($errors | Out-String)}
-$node=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Wait-WorkerHealth'},$true)[0]
-. ([scriptblock]::Create($node.Extent.Text.Replace('.AddSeconds(45)','.AddMilliseconds(10)')))
-function Test-Path {param($LiteralPath) return $true}
-function Assert-NoReparse {param($path)}
-function Get-Item {param($LiteralPath) [pscustomobject]@{Length=100}}
-function Get-Content {param($LiteralPath,[switch]$Raw,$Encoding) return $script:fixture}
-function Get-InstalledWorkers {param($exe) [pscustomobject]@{ProcessId=123}}
-function Start-Sleep {param($Milliseconds)}
-$script:fixture='{"version":"test","time":100,"pid":123}'
-Wait-WorkerHealth 'fixture.json' 'test' 'fixture.exe' 100
-foreach($invalid in @('{"version":"old","time":100,"pid":123}','{"version":"test","time":99,"pid":123}','{"version":"test","time":100,"pid":456}')){
-    $script:fixture=$invalid;$refused=$false
-    try {Wait-WorkerHealth 'fixture.json' 'test' 'fixture.exe' 100} catch {$refused=$true}
-    if(-not $refused){throw 'Invalid/stale/unowned health accepted'}
-}
-Write-Output 'health-check-passed'
-'''
-        env={**os.environ,'GUARDDESK_INSTALL_TEST_SCRIPT':str(usb.SCRIPT)}
-        result=subprocess.run([str(usb.powershell_path()),'-NoLogo','-NoProfile','-NonInteractive','-Command',code],env=env,capture_output=True,timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'));self.assertIn(b'health-check-passed',result.stdout)
+    def test_legacy_direct_installer_is_only_a_compatibility_stop(self):
+        body=usb.SCRIPT.read_text(encoding='utf-8-sig')
+        commands=body.split('\n)\n',1)[1].strip()
+        self.assertEqual(commands, "throw 'Legacy installer retired. Use the company-provisioned signed GuardDesk setup entry.'")
 
 
 class InstallerPackageValidationTest(unittest.TestCase):

@@ -99,7 +99,9 @@ def configure(directory,enabled,*,keep_current=False):
     desired={key:(saved[key]|1) if enabled else saved[key] for key in IDS}
     for key in IDS:
         if current[key]!=desired[key]:
-            auditpol('/set',f'/subcategory:{key}',f"/success:{'enable' if desired[key]&1 else 'disable'}",f"/failure:{'enable' if desired[key]&2 else 'disable'}")
+            # Only the success bit belongs to this collector. Group Policy can
+            # change failure auditing between our initial read and this write.
+            auditpol('/set',f'/subcategory:{key}',f"/success:{'enable' if desired[key]&1 else 'disable'}")
     verified=read_flags(directory) if current!=desired else current
     if verified!=desired:raise OSError('Process audit readback mismatch; review company policy')
     if not enabled:backup.unlink()

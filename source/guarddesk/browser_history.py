@@ -23,6 +23,8 @@ INTERVAL = 10
 MAX_PROFILES = 64
 BATCH = 100
 MAX_SNAPSHOT = 64 * 1024 * 1024
+# Ready before a poll runs out of memory. Replaced on the next successful poll.
+MEMORY_PRESSURE_STATUS = {'status': 'failed', 'reason': 'memory_pressure'}
 
 
 def chrome_time(value):
@@ -82,12 +84,16 @@ class BrowserHistory:
         from .performance import background_work
         with background_work():
             while not self.stop.is_set():
+                delay = INTERVAL
                 try:
                     self.poll()
+                except MemoryError:
+                    self.agent.feature_status['browser_history'] = MEMORY_PRESSURE_STATUS
+                    delay = 30
                 except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                     # Paths, URLs and database exception text can contain secrets.
                     self.agent.feature_status['browser_history'] = {'status': 'failed', 'reason': 'collector_error'}
-                self.stop.wait(INTERVAL)
+                self.stop.wait(delay)
 
     def poll(self):
         if self.user.casefold().endswith(('\\system', '\\local service', '\\network service')):

@@ -3,6 +3,7 @@
 #include "recovery_store.hpp"
 #include "recovery_runtime.hpp"
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 // This entry exists in the owned probe only. It operates solely on the empty
@@ -14,6 +15,27 @@ inline int recovery_store_probe(const std::filesystem::path& root){
         check(root.is_absolute() && std::filesystem::is_directory(root) && std::filesystem::is_empty(root));
         const std::wstring did=L"ee5138c901b7ad6898b27c94";
         const auto path=root/L"service-recovery.bin";
+        // Start with a real v1 primary journal (no companion file), as installed
+        // on an existing endpoint. Check both migration and old-reader bytes.
+        {
+            LegacyRecord old;std::memcpy(old.device.data(),"0123456789abcdef01234567",24);
+            old.sequence=1;old.phase=waiting;old.attempts=1;
+            old.updated=old.window_start=old.retry_at[0]=now();old.last_error=old.first_error=27;
+            old.checksum=checksum(old);
+            {std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(&old),sizeof(old));check(out.good());}
+            {Store read(root,did,true);check(read.record.schedule.delay_ms==30000 && !read.record.hold);}
+            check(!std::filesystem::exists(root/L"service-recovery-schedule.bin"));
+            {
+                Store upgraded(root,did);upgraded.record.schedule.stage=5;upgraded.save();
+                Store read(root,did,true);check(read.record.schedule.stage==5);
+            }
+            LegacyRecord compatible;
+            {std::ifstream in(path,std::ios::binary);in.seekg(sizeof(old));
+                in.read(reinterpret_cast<char*>(&compatible),sizeof(compatible));check(in.good());}
+            validate(compatible,old.device);
+            check(compatible.attempts==1 && compatible.phase==waiting);
+            check(DeleteFileW(path.c_str()) && DeleteFileW((root/L"service-recovery-schedule.bin").c_str()));
+        }
         {
             stage=1;
             Store state(root,did);
@@ -62,13 +84,13 @@ inline int recovery_store_probe(const std::filesystem::path& root){
         check(DeleteFileW(alias.c_str())!=FALSE);
         HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);check(file!=INVALID_HANDLE_VALUE);
         stage=6;
-        const std::array<BYTE,2*sizeof(Record)> corrupt{};DWORD wrote=0;
+        const std::array<BYTE,2*sizeof(LegacyRecord)> corrupt{};DWORD wrote=0;
         const bool okay=WriteFile(file,corrupt.data(),static_cast<DWORD>(corrupt.size()),&wrote,nullptr) && wrote==corrupt.size();
         CloseHandle(file);check(okay);
         bool rejected=false;try{Store state(root,did);}catch(...){rejected=true;}check(rejected);
-        check(std::filesystem::file_size(path)==2*sizeof(Record)); // Invalid state was preserved, not reset.
+        check(std::filesystem::file_size(path)==2*sizeof(LegacyRecord)); // Invalid state was preserved, not reset.
         check(DeleteFileW(path.c_str())!=FALSE);
-        std::cout<<"owned_recovery_store=passed; cases=8; SYSTEM=not_tested\n";return 0;
+        std::cout<<"owned_recovery_store=passed; cases=9; SYSTEM=not_tested\n";return 0;
     }catch(const std::exception& error){std::cout<<"owned_recovery_store_failed_stage="<<stage<<" winerror="<<GetLastError()<<" reason="<<error.what()<<"\n"<<std::flush;return 1;}
 }
 #endif

@@ -5,6 +5,7 @@ from worktree import contained,digest,environment,files,python,stage,webrtc_sour
 from management_package import package,publish,scan,verify_zip,write
 from native_inputs import prepare
 from restore_release_inputs import restore
+from internal_signing import InternalSigner
 ROOT=Path(__file__).resolve().parents[1]
 
 def version(value):
@@ -55,6 +56,9 @@ def legacy_recovery_input(root,artifact_root):
 
 def prerequisites(root,args):
     target,baseline=output_path(root,args.version,args.revision);python(root)
+    if args.signing_certificate:
+        signer=InternalSigner(args.signing_certificate,args.publisher_sha256)
+        signer.check_account()
     lock=json.loads((root/'dependencies/management-package.lock.json').read_text())
     if digest(Path(lock['compiler']))!=lock['compiler_sha256']:raise ValueError('Reviewed C# compiler differs')
     restore(root,args.artifact_root or root,json.loads((root/'dependencies/release-inputs.lock.json').read_text()),False)
@@ -142,9 +146,15 @@ def execute(root,args):
         unit=one_new(root/'runtime/test-results','unit-*.json',unit_before);unit_body=passing(unit)
         if unit_body['skipped'] or unit_body['tests']<195:raise ValueError('Full cumulative source inventory requires at least 195 cases and zero skips')
         report['source_regression']={'receipt':str(unit),'sha256':digest(unit),'tests':unit_body['tests']}
+        signer=None
+        signing_args=[]
+        if args.signing_certificate:
+            sys.path.insert(0,str(root/'source'))
+            signer=InternalSigner(args.signing_certificate,args.publisher_sha256)
+            signing_args=['--signing-certificate',args.signing_certificate,'--publisher-sha256',signer.publisher]
         receipt=pipeline.new('integrated','remote-center-build-*/receipt.json',[exe,'-X','utf8','-m','tools.build_integrated_center',
             '--version',args.version,'--cohort',cohort,'--service',service,
-            '--notices',root/'runtime/remote-native-notices-001','--tests',unit],3600)
+            '--notices',root/'runtime/remote-native-notices-001','--tests',unit,*signing_args],3600)
         build=passing(receipt);product=receipt.parent/'product/GuardDesk'
         pipeline.command('runtime-startup',[exe,'-X','utf8',Path(build['source'])/'tools/probe_remote_runtime_startup.py',
             '--product',product,'--report',run/'runtime-startup.json'])
@@ -156,7 +166,7 @@ def execute(root,args):
             '--report',run/'recovery-maintenance.json'])
         passing(run/'recovery-maintenance.json')
         print('Stage: complete ZIP',flush=True)
-        candidate,proof=package(root,source,run,receipt,args.version,args.revision,env)
+        candidate,proof=package(root,source,run,receipt,args.version,args.revision,env,signer=signer)
         pipeline.command('actual-zip-acl-cmd',[exe,'-X','utf8',Path(build['source'])/'tools/probe_management_source_setup.py',
             '--pipeline-run','--helper-root',run,'--final-package',candidate,'--expected-version',args.version,
             '--baseline-package',copied,'--baseline-sha256',baseline['artifact']['sha256']],1200)
@@ -173,6 +183,8 @@ def execute(root,args):
             package_sha256=proof['sha256'],package=str(target),actual_zip_cases=len(acl['cases']),
             source_stable=True,accepted_baseline_unchanged=True)
         publish(candidate,target,proof['sha256']);report['passed']=True
+        report['signed']=proof['signed']
+        if signer:report['publisher_sha256']=signer.publisher
     except Exception as exc:
         report['failure']={'type':type(exc).__name__,'message':str(exc)}
         print('STOPPED: '+str(exc),flush=True)
@@ -190,7 +202,12 @@ def main():
     parser.add_argument('--reuse-native-from',type=Path,help='Explicit approved 105 cache root; unchanged source only')
     parser.add_argument('--webrtc-source',type=Path,help='Explicit existing pinned WebRTC source for a real rebuild')
     parser.add_argument('--check',action='store_true',help='Read-only prerequisite check, no build/staging/download')
+    parser.add_argument('--signing-certificate',type=Path,help='DER .cer for an offline internally signed candidate')
+    parser.add_argument('--publisher-sha256',help='Independently approved SHA-256 of that DER certificate')
     args=parser.parse_args()
+    if bool(args.signing_certificate)!=bool(args.publisher_sha256):
+        parser.error('Provide both --signing-certificate and --publisher-sha256')
+    if args.signing_certificate:args.signing_certificate=args.signing_certificate.resolve()
     root=ROOT.resolve(strict=True)
     try:
         target=prerequisites(root,args)

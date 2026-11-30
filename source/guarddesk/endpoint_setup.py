@@ -188,12 +188,20 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
     if os.name != 'nt': raise OSError('簡易端點安裝只支援 Windows')
     from .windows_privilege import is_admin
     if is_admin(): raise PermissionError('請以實際使用者身分直接雙擊，不要先以管理員執行；原生元件會另顯示 UAC')
+    # Check before creating a new identity. Check again at the actual UAC boundary.
+    if native_install is None:
+        from .installer_trust import trusted_bootstrap
+        trusted_bootstrap()
     connection = Path(connection).resolve(); package = connection.parent
     url, ca = read_connection(connection)
     from .update_packages import trust_file
     trust = package / 'update-trust.json'
     if not trust.is_file(): raise ValueError('缺少更新信任公鑰，請從新版管理中心重新下載完整端點安裝包。')
     pinned = trust_file(trust)  # Reject missing/corrupt update material before enrollment.
+    if native_install is None:
+        from .installer_trust import require_enrollment_authority
+        with Path(ca).open('rb') as stream:
+            require_enrollment_authority({'server':url, 'update_key':pinned}, stream.read(65537))
     body=json.loads(connection.read_text(encoding='utf-8-sig'))
     from .remote_trial_install import check_connection,check_settings
     check_connection(body,package)
@@ -282,11 +290,11 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
         if settings.get('browser_trust') not in (None,browser_trust):raise ValueError('CA 信任授權改變，請 MIS 核對，不自動更換')
         settings['browser_trust']=browser_trust
     save(config,settings)
-    print('[3/5] 註冊已保存。接著安裝受保護元件，請 MIS 核准 Windows UAC；不需要手動執行 PowerShell。', flush=True)
+    print('[3/5] 註冊已保存。請 MIS 在 Windows UAC 核對公司簽署的 GuardDeskSetup.exe 與發行者。', flush=True)
     from .usb_install import install as normal_native_install
     stopped = False
     try:
-        (native_install or (lambda cfg: normal_native_install(cfg, source=app)))(config)
+        (native_install or normal_native_install)(config)
         from .remote_trial import enabled
         if enabled():print('僅遠端協助測試：不安裝瀏覽器擴充、不啟用日誌收集或自動升級。',flush=True)
         else:print('瀏覽器擴充：'+('企業部署政策已交由瀏覽器套用；需等待擴充實際連線，請 MIS 在中心核對。' if settings.get('browser_deployment') else '發布來源尚未設定；網站上傳收集尚未就緒，請 MIS 設定發布後重跑同一安裝包。'),flush=True)
@@ -347,10 +355,9 @@ def uninstall(root=None):
     settings = json.loads(config.read_text(encoding='utf-8'))
     if settings.get('proxy_enabled') or (config.parent / 'windows/installed.json').exists():
         raise OSError('請先由 MIS 處理瀏覽器擴充／代理及舊式 SACL/QoS，保留目前保護')
-    stop_running(config)
-    state = json.loads((root / 'endpoint-install.json').read_text(encoding='utf-8'))
     from .usb_install import install as native_install
-    native_install(config, 'Uninstall', source=Path(state['app']))
+    native_install(config, 'Uninstall')
+    stop_running(config)
     from .browser_host import unregister_owned
     unregister_owned(config)
     remove_autostart_for_config(config)

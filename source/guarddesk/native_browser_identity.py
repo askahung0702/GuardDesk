@@ -102,7 +102,7 @@ def protected_browser_image(path):
         raise IdentityError('image_permissions_untrusted') from None
 
 
-def signed_publisher(path):
+def signed_publisher(path, *, certificate_sha256=False):
     """Authenticode + cached chain revocation, no UI or network retrieval.
 
     WinVerifyTrust must return exactly zero. Missing cached revocation data is
@@ -148,6 +148,13 @@ def signed_publisher(path):
         certificate = trust.WTHelperGetProvCertFromChain(signer, 0) if signer else None
         if not certificate or certificate.contents.size < ctypes.sizeof(CertPrefix) or not certificate.contents.certificate:
             raise IdentityError('signer_unavailable')
+        if certificate_sha256:
+            digest = (ctypes.c_ubyte * 32)()
+            size = w.DWORD(len(digest))
+            crypt.CertGetCertificateContextProperty.argtypes = [w.LPVOID, w.DWORD, w.LPVOID, ctypes.POINTER(w.DWORD)]
+            if not crypt.CertGetCertificateContextProperty(certificate.contents.certificate, 107, digest, ctypes.byref(size)) or size.value != len(digest):
+                raise IdentityError('signer_fingerprint_unavailable')
+            return bytes(digest).hex()
         text = ctypes.create_unicode_buffer(256)
         oid = ctypes.create_string_buffer(b'2.5.4.10')  # organizationName, not display text
         length = crypt.CertGetNameStringW(certificate.contents.certificate, 3, 0, oid, text, len(text))

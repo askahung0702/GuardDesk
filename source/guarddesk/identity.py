@@ -5,6 +5,7 @@ import os
 import socket
 import time
 import uuid
+from .windows_abi import WtsSessionInfo
 
 
 def current_account():
@@ -21,9 +22,8 @@ def session_metadata():
     accounts={current_account()};sessions=[];coverage='process_account_only';boot=None
     if os.name=='nt':
         from ctypes import wintypes as w
-        class Info(ctypes.Structure):_fields_=[('id',w.DWORD),('station',w.LPWSTR),('state',ctypes.c_int)]
         api=ctypes.WinDLL('wtsapi32',use_last_error=True)
-        api.WTSEnumerateSessionsW.argtypes=[w.HANDLE,w.DWORD,w.DWORD,ctypes.POINTER(ctypes.POINTER(Info)),ctypes.POINTER(w.DWORD)];api.WTSEnumerateSessionsW.restype=w.BOOL
+        api.WTSEnumerateSessionsW.argtypes=[w.HANDLE,w.DWORD,w.DWORD,ctypes.POINTER(ctypes.POINTER(WtsSessionInfo)),ctypes.POINTER(w.DWORD)];api.WTSEnumerateSessionsW.restype=w.BOOL
         api.WTSQuerySessionInformationW.argtypes=[w.HANDLE,w.DWORD,ctypes.c_int,ctypes.POINTER(w.LPWSTR),ctypes.POINTER(w.DWORD)];api.WTSQuerySessionInformationW.restype=w.BOOL
         api.WTSFreeMemory.argtypes=[w.LPVOID]
         def query(sid,kind):
@@ -31,7 +31,7 @@ def session_metadata():
             if not api.WTSQuerySessionInformationW(None,sid,kind,ctypes.byref(pointer),ctypes.byref(size)):return ''
             try:return pointer.value or ''
             finally:api.WTSFreeMemory(ctypes.cast(pointer,w.LPVOID))
-        values=ctypes.POINTER(Info)();count=w.DWORD()
+        values=ctypes.POINTER(WtsSessionInfo)();count=w.DWORD()
         if api.WTSEnumerateSessionsW(None,0,1,ctypes.byref(values),ctypes.byref(count)):
             try:
                 for i in range(min(count.value,64)):

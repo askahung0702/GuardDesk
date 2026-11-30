@@ -9,16 +9,23 @@ import subprocess
 import sys
 import threading
 import time
-from .machine_agent import PIPE, MAX_MESSAGE
+from .machine_agent import PIPE, MAX_MESSAGE, MachineChannelUnavailable
+from .windows_abi import StartupInfo, ProcessInformation
 from .native_connector_pipe import _api, _IO, _Security, _client_sid, _ImpersonationFailure
 
 # A SYSTEM service token may default newly created objects to Administrators.
 # The session client authenticates this owner; never inherit that token default.
 PIPE_SECURITY = 'O:SYD:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;GRGW;;;IU)'
+# Windows insufficient memory, out of memory, system resources and commit limit.
+RESOURCE_ERRORS = frozenset((8, 14, 1450, 1455))
 
 
 class MachineBusy(TimeoutError):
     """Capacity pressure is not evidence the SYSTEM parent has exited."""
+
+
+class MachineRequestRejected(ConnectionError):
+    """The verified listener answered with an explicit negative response."""
 
 
 def installed_image():
@@ -100,6 +107,8 @@ class Listener:
     def __init__(self, router):
         self.router = router; self.stop = threading.Event(); self.api = _api()
         self.handles = []; self.threads = []
+        self.last_check = self.last_reply = time.monotonic()
+        self.failed_probes = 0
         from .update_native import protected_tree
         protected_tree(installed_image().parent, recursive=False)
         protected_tree(installed_image())
@@ -108,7 +117,12 @@ class Listener:
             for handle in self.handles:
                 thread = threading.Thread(target=self.serve, args=(handle,), name='GuardDesk session RPC', daemon=True)
                 thread.start(); self.threads.append(thread)
-        except BaseException: self.close(); raise
+        except BaseException as exc:
+            self.close()
+            if getattr(exc, 'winerror', None) in RESOURCE_ERRORS:
+                # A service worker without its machine pipe cannot serve sessions.
+                raise MachineChannelUnavailable('Machine RPC allocation failed at startup') from exc
+            raise
 
     def pipe(self, first):
         adv = ctypes.WinDLL('advapi32', use_last_error=True); descriptor = w.LPVOID()
@@ -132,52 +146,102 @@ class Listener:
         finally: self.api.LocalFree(descriptor)
 
     def serve(self, handle):
-        api = self.api; io = _IO(api,handle,self.stop,MAX_MESSAGE)
         while not self.stop.is_set():
             try:
+                self._serve_connections(handle)
+                return
+            except MemoryError:
+                # The connection has been disconnected. Reuse this owned slot
+                # after a pause, including when allocation failed sending an error.
+                pass
+            self.stop.wait(1)
+
+    def _serve_connections(self, handle):
+        api = self.api; io = _IO(api,handle,self.stop,MAX_MESSAGE)
+        while not self.stop.is_set():
+            connected = False
+            try:
                 io.operation('connect', timeout=60)
-                request = json.loads(io.operation('read',timeout=5))
-                if not isinstance(request,dict):raise ValueError('Invalid request envelope')
-                generation=request.pop('generation',None)
-                if request.get('path') not in ('/local/status','/local/bootstrap','/local/remote-bootstrap') and generation!=self.router.generation:
-                    raise PermissionError('Machine generation changed')
-                if generation is not None and generation!=self.router.generation:
-                    raise PermissionError('Machine generation changed')
-                if request == {'path': '/local/status', 'body': {}}:
-                    result = self.router.dispatch(request)
-                else:
-                    pid = w.ULONG()
-                    if not api.GetNamedPipeClientProcessId(handle,ctypes.byref(pid)):
-                        raise ctypes.WinError(ctypes.get_last_error())
-                    sid = _client_sid(api,handle)  # Always revert before network/disk operations.
-                    with process_lease(api,pid.value) as peer:
-                        state = self.router.sessions().get(peer['session'])
-                        if peer['sid'] != sid or not state or state['sid'] != sid:
-                            raise PermissionError('Machine Agent session identity mismatch')
-                        peer['logon'] = state['logon']
-                        result = self.router.dispatch(request,peer)
-                payload = json.dumps({'ok':True,'result':result,'generation':self.router.generation},ensure_ascii=False).encode('utf-8')
-                io.operation('write',payload,timeout=3)
-                # DisconnectNamedPipe discards unread buffered data. Wait for
-                # a tiny bounded delivery ACK instead of blocking FlushFileBuffers.
-                if io.operation('read',timeout=3)!=b'{}':raise ValueError('Invalid delivery ACK')
+                connected = True
+                self._exchange(io, handle)
             except _ImpersonationFailure:
                 # Never continue privileged operations on an impersonated thread.
                 self.stop.set(); return
-            except (OSError,ValueError,TypeError,KeyError):
-                if not self.stop.is_set():
+            except (OSError,ValueError,TypeError,KeyError) as exc:
+                if getattr(exc, 'winerror', None) in RESOURCE_ERRORS:
+                    raise MemoryError('Machine RPC allocation failed') from exc
+                if connected and not self.stop.is_set():
                     try: io.operation('write',b'{"ok":false,"error":"machine_request_failed"}',timeout=1)
                     except (OSError,ValueError): pass
                     else:
                         # Preserve a rejected reply until the peer reads/closes,
                         # with the same bounded IO used for successful delivery.
-                        try:io.operation('read',timeout=1)
+                        try:io.operation('read',timeout=1,read_limit=2)
                         except (OSError,ValueError):pass
             finally: api.DisconnectNamedPipe(handle)
 
+    def _exchange(self, io, handle):
+        # Drop this request and its serialized reply before waiting for another connection.
+        request = json.loads(io.operation('read',timeout=5))
+        if not isinstance(request,dict):raise ValueError('Invalid request envelope')
+        generation=request.pop('generation',None)
+        if request.get('path') not in ('/local/status','/local/bootstrap','/local/remote-bootstrap') and generation!=self.router.generation:
+            raise PermissionError('Machine generation changed')
+        if generation is not None and generation!=self.router.generation:
+            raise PermissionError('Machine generation changed')
+        if request == {'path': '/local/status', 'body': {}}:
+            result = self.router.dispatch(request)
+        else:
+            pid = w.ULONG()
+            if not self.api.GetNamedPipeClientProcessId(handle,ctypes.byref(pid)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            sid = _client_sid(self.api,handle)  # Always revert before network/disk operations.
+            with process_lease(self.api,pid.value) as peer:
+                state = self.router.sessions().get(peer['session'])
+                if peer['sid'] != sid or not state or state['sid'] != sid:
+                    raise PermissionError('Machine Agent session identity mismatch')
+                peer['logon'] = state['logon']
+                result = self.router.dispatch(request,peer)
+        payload = json.dumps({'ok':True,'result':result,'generation':self.router.generation},ensure_ascii=False).encode('utf-8')
+        io.operation('write',payload,timeout=3)
+        # DisconnectNamedPipe discards unread buffered data. Wait for
+        # a tiny bounded delivery ACK instead of blocking FlushFileBuffers.
+        if io.operation('read',timeout=3,read_limit=2)!=b'{}':raise ValueError('Invalid delivery ACK')
+        self.last_reply = time.monotonic()
+
+    def check_health(self):
+        now = time.monotonic()
+        previous = self.last_check
+        if self.stop.is_set() or now - previous < 30:
+            return
+        self.last_check = now
+        if not all(thread.is_alive() for thread in self.threads):
+            if self.stop.is_set():
+                return
+            raise MachineChannelUnavailable('Machine RPC listener thread exited')
+        if self.last_reply <= previous:
+            try:
+                request('/local/status', {}, timeout=1, parent=os.getpid())
+            except MachineRequestRejected:
+                # The channel responded. A rejected operation has its own cause.
+                pass
+            except PermissionError:
+                self.failed_probes = 0
+                raise
+            except (OSError, ValueError, MemoryError) as exc:
+                # A disconnect alone proves no request completed. A delivery ACK
+                # received while the probe was running does establish progress.
+                if not self.stop.is_set() and self.last_reply <= previous:
+                    self.failed_probes += 1
+                    if self.failed_probes >= 3:
+                        raise MachineChannelUnavailable('Machine RPC status unresponsive') from exc
+                    return
+        self.failed_probes = 0
+
     def close(self):
         self.stop.set()
-        for thread in self.threads: thread.join(12)
+        deadline=time.monotonic()+12
+        for thread in self.threads: thread.join(max(0,deadline-time.monotonic()))
         if any(thread.is_alive() for thread in self.threads):
             raise OSError('Machine RPC still winding down; retain installed runtime')
         for handle in self.handles: self.api.CloseHandle(handle)
@@ -222,6 +286,8 @@ def request(path, body, timeout=15, parent=None, generation=None):
         io=_IO(api,handle,threading.Event(),MAX_MESSAGE)
         io.operation('write',payload,timeout=timeout)
         reply=json.loads(io.operation('read',timeout=timeout))
+        if isinstance(reply,dict) and reply.get('ok') is False:
+            raise MachineRequestRejected('Machine Agent request rejected')
         if not isinstance(reply,dict) or reply.get('ok') is not True:
             raise ConnectionError('Machine Agent request rejected')
         if generation is not None and reply.get('generation')!=generation:
@@ -295,23 +361,19 @@ class Platform:
                 if token: api.CloseHandle(token)
         return result
     def launch(self,session,state,agent):
-        class Startup(ctypes.Structure):
-            _fields_=[('cb',w.DWORD),('reserved',w.LPWSTR),('desktop',w.LPWSTR),('title',w.LPWSTR),('x',w.DWORD),('y',w.DWORD),('xs',w.DWORD),('ys',w.DWORD),('xc',w.DWORD),('yc',w.DWORD),('fill',w.DWORD),('flags',w.DWORD),('show',w.WORD),('reserved2',w.WORD),('reserved_ptr',w.LPVOID),('stdin',w.HANDLE),('stdout',w.HANDLE),('stderr',w.HANDLE)]
-        class Process(ctypes.Structure):
-            _fields_=[('process',w.HANDLE),('thread',w.HANDLE),('pid',w.DWORD),('tid',w.DWORD)]
         api=_api();adv=ctypes.WinDLL('advapi32',use_last_error=True)
         wts=ctypes.WinDLL('wtsapi32',use_last_error=True);envapi=ctypes.WinDLL('userenv',use_last_error=True)
         wts.WTSQueryUserToken.argtypes=[w.ULONG,ctypes.POINTER(w.HANDLE)]
         envapi.CreateEnvironmentBlock.argtypes=[ctypes.POINTER(w.LPVOID),w.HANDLE,w.BOOL]
         envapi.DestroyEnvironmentBlock.argtypes=[w.LPVOID]
-        adv.CreateProcessAsUserW.argtypes=[w.HANDLE,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,ctypes.POINTER(Startup),ctypes.POINTER(Process)]
-        token=w.HANDLE();environment=w.LPVOID();process=Process()
+        adv.CreateProcessAsUserW.argtypes=[w.HANDLE,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,ctypes.POINTER(StartupInfo),ctypes.POINTER(ProcessInformation)]
+        token=w.HANDLE();environment=w.LPVOID();process=ProcessInformation()
         try:
             if not wts.WTSQueryUserToken(session,ctypes.byref(token)): raise ctypes.WinError(ctypes.get_last_error())
             from .document_context import token_sid
             if token_sid(token)!=state['sid']: raise PermissionError('Logon identity changed')
             if not envapi.CreateEnvironmentBlock(ctypes.byref(environment),token,False): raise ctypes.WinError(ctypes.get_last_error())
-            exe=installed_image();startup=Startup();startup.cb=ctypes.sizeof(startup);startup.desktop='winsta0\\default'
+            exe=installed_image();startup=StartupInfo();startup.cb=ctypes.sizeof(startup);startup.desktop='winsta0\\default'
             command=ctypes.create_unicode_buffer(subprocess.list2cmdline([str(exe),'machine-session','--parent',str(os.getpid())]))
             if not adv.CreateProcessAsUserW(token,str(exe),command,None,None,False,0x08000000|0x400,environment,str(exe.parent),ctypes.byref(startup),ctypes.byref(process)):
                 raise ctypes.WinError(ctypes.get_last_error())

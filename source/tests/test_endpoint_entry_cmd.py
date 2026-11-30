@@ -39,6 +39,16 @@ class EndpointEntryCmdTest(unittest.TestCase):
             raw.decode('ascii');self.assertNotIn(b'chcp',raw.lower());self.assertNotIn(b'\n',raw.replace(b'\r\n',b''))
             self.assertNotIn(b'\xef\xbb\xbf',raw)
 
+    def test_high_system_and_unreadable_token_stop_before_private_executable(self):
+        query = b'"%__APPDIR__%whoami.exe" /groups /fo csv /nh'
+        for raw in (SETUP, UPGRADE):
+            self.assertEqual(raw.count(query), 1)
+            for token in (b'S-1-16-12288', b'S-1-16-16384', b'unknown'):
+                probe = raw.replace(query, b'echo "fixture","Label","' + token + b'",""')
+                code, output = self.run_entry(self.fixture(probe))
+                self.assertEqual(code, 5)
+                self.assertNotIn(b'ARGS64=', output)
+
     def test_complete_entries_preserve_exact_argv_for_three_parent_code_pages(self):
         for raw,upgrade in ((SETUP,False),(UPGRADE,True)):
             root=self.fixture(raw)

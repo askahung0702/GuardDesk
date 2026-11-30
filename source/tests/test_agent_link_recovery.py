@@ -225,6 +225,16 @@ class AvailabilityTest(unittest.TestCase):
         self.assertEqual(check(self.device(now-500,float('nan')),now),'offline')
         self.assertEqual(check(self.device(now+500,now+500),now),'offline')
 
+    def test_fleet_filters_partial_and_offline_independently(self):
+        from guarddesk import fleet
+        from types import SimpleNamespace
+        rows=[dict(id=key,name=key,department='test',revoked=False,status='offline',availability=key,inventory={},
+                   group_id=None,policy_progress=[]) for key in ('offline','partial')]
+        with patch.object(fleet,'catalog',return_value=rows):
+            for key in ('offline','partial'):
+                page=fleet.page(None,SimpleNamespace(groups={},version=1),{'health':[key]})
+                self.assertEqual([d['id'] for d in page['items']],[key])
+
     def test_contact_column_migrates_and_writes_are_throttled(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'control.sqlite3';store=Store(path);Store(path)  # idempotent re-open

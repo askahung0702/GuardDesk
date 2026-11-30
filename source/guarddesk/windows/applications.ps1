@@ -44,8 +44,19 @@ function Audit-Flags {
 function Restore-ProcessAudit {
     if(Test-Path -LiteralPath $auditBackup){
         $saved=Get-Content -LiteralPath $auditBackup -Raw|ConvertFrom-Json;$current=Audit-Flags
-        foreach($id in $ids){$flags=[int]$saved.$id;if($current[$id] -ne ($flags -bor 1)){throw 'Process audit changed outside GuardDesk; preserve company policy'}}
-        foreach($id in $ids){$flags=[int]$saved.$id;$success=if($flags -band 1){'enable'}else{'disable'};$failure=if($flags -band 2){'enable'}else{'disable'};& (Join-Path ([Environment]::SystemDirectory) 'auditpol.exe') /set "/subcategory:$id" "/success:$success" "/failure:$failure"|Out-Null;if($LASTEXITCODE -ne 0){throw 'Process audit restore failed'}}
+        foreach($id in $ids){
+            $flags=[int]$saved.$id
+            if($current[$id] -notin @($flags,($flags -bor 1))){throw 'Process audit changed outside GuardDesk; preserve company policy'}
+        }
+        foreach($id in $ids){
+            $flags=[int]$saved.$id
+            if($current[$id] -eq $flags){continue}
+            $success=if($flags -band 1){'enable'}else{'disable'}
+            & (Join-Path ([Environment]::SystemDirectory) 'auditpol.exe') /set "/subcategory:$id" "/success:$success" | Out-Null
+            if($LASTEXITCODE -ne 0){throw 'Process audit restore failed'}
+        }
+        $verified=Audit-Flags
+        foreach($id in $ids){if($verified[$id] -ne [int]$saved.$id){throw 'Process audit restore readback mismatch'}}
         Remove-Item -LiteralPath $auditBackup -Force
     }
 }
@@ -60,7 +71,18 @@ if($payload.audit){
     $current=Audit-Flags
     if(-not(Test-Path -LiteralPath $auditBackup)){Save-Json $current $auditBackup}
     $saved=Get-Content -LiteralPath $auditBackup -Raw|ConvertFrom-Json
-    foreach($id in $ids){if($current[$id] -notin @([int]$saved.$id,([int]$saved.$id -bor 1))){throw 'Process audit conflict'};& (Join-Path ([Environment]::SystemDirectory) 'auditpol.exe') /set "/subcategory:$id" /success:enable | Out-Null;if($LASTEXITCODE -ne 0){throw 'Process audit enable failed'}}
+    foreach($id in $ids){if($current[$id] -notin @([int]$saved.$id,([int]$saved.$id -bor 1))){throw 'Process audit conflict'}}
+    $auditChanged=$false
+    foreach($id in $ids){
+        if($current[$id] -band 1){continue}
+        & (Join-Path ([Environment]::SystemDirectory) 'auditpol.exe') /set "/subcategory:$id" /success:enable | Out-Null
+        if($LASTEXITCODE -ne 0){throw 'Process audit enable failed'}
+        $auditChanged=$true
+    }
+    if($auditChanged){
+        $verified=Audit-Flags
+        foreach($id in $ids){if($verified[$id] -ne ([int]$saved.$id -bor 1)){throw 'Process audit enable readback mismatch'}}
+    }
 }else{Restore-ProcessAudit}
 }
 $control='disabled'

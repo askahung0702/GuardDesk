@@ -5,6 +5,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 async function run() {
+  const app=fs.readFileSync(path.join(__dirname,'../guarddesk/static/app.js'),'utf8');
+  const badges=vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('const availability ='),app.indexOf('const level =')),badges);
+  assert.match(badges.status({status:'offline',availability:'partial'}),/部分連線/);
+  assert.match(badges.status({status:'online'}),/上線/);
+  assert.match(badges.status({revoked:true,status:'offline',availability:'partial'}),/已撤銷/);
   const clicks = [];
   const writes = [];
   const device = {id:'test-pc',name:'TEST',availability:'offline',offline_days:3,
@@ -32,6 +38,7 @@ async function run() {
   const actions = () => [...html.matchAll(/data-action="([^"]+)"/g)].map(match=>match[1]).filter(key=>key!=='detail-tab');
   assert.deepEqual(actions(),['detail-move','detail-assign','detail-heartbeat-mode','purge-retire']);
   assert.match(html,/連續離線 3 天/);
+  assert.match(html,/最後一般心跳 尚未回報 · 最後元件聯絡 尚未回報/);
   assert.match(html,/上次離線 未滿 1 天/);
   const click = async () => {
     const button={dataset:{action:'detail-heartbeat-mode',id:device.id},disabled:false};

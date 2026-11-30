@@ -110,6 +110,16 @@ class SessionLifetimeTest(unittest.TestCase):
             serve_session(self.packet,2,self.stop,self.request,self.factory,retry_seconds=.001)
         self.assertTrue(self.stop.is_set());self.assertIn('remote_closed',self.events)
 
+    def test_collector_memory_failure_retries_in_same_session(self):
+        def run(*args, **kwargs):
+            self.events.append('collector')
+            if self.events.count('collector') == 1:
+                raise MemoryError
+            self.stop.set()
+        with patch('guarddesk.machine_agent_session.prepare', return_value=Path('owned/config.json')), patch('guarddesk.desktop_agent.run', side_effect=run):
+            serve_session(self.packet, 2, self.stop, self.request, self.factory, retry_seconds=.001)
+        self.assertEqual(self.events, ['remote_started', 'collector', 'collector', 'remote_closed'])
+
     def test_disabled_remote_reports_false_but_collectors_continue(self):
         self.packet['enabled']=False
         def run(*args,**kwargs):self.stop.set()

@@ -11,6 +11,7 @@ from . import __version__
 PIPE = r'\\.\pipe\GuardDesk-MachineAgent-v1'
 MAX_MESSAGE = 4 * 1024 * 1024
 MAX_SESSIONS = 8
+SUPERVISOR_FAILURE = {'operation':'supervisor_thread','type':'diagnostic_unavailable'}
 USER_PATHS = frozenset(('/api/agent/heartbeat', '/api/agent/events',
     '/api/agent/custom-settings', '/api/agent/custom-status',
     '/api/agent/uninstall/poll','/api/agent/uninstall/status',
@@ -30,6 +31,10 @@ def cached_machine_policy(agent):
         if name in rows:packet[field]=json.loads(rows[name])
     decode_agent_policy(packet)
     return packet
+
+
+class MachineChannelUnavailable(RuntimeError):
+    """A local listener failed to deliver a response or lost a worker thread."""
 
 
 class Router:
@@ -451,8 +456,10 @@ class Supervisor:
         self.errors = 0; self.last_error = None; self.thread = None
         self.launch_blocked_antimalware = False
         self.fatal_error = None
+        self.memory_failure = False
         self.router = Router(agent, lambda: dict(self.states), admin_launcher=getattr(platform, 'admin_launcher', None),native_launcher=getattr(platform,'native_launcher',None))
         self.listener = None
+        self.channel_retry_after = 0
         self.monitor = None; self.monitor_policy = None
 
     def snapshot(self):
@@ -477,8 +484,11 @@ class Supervisor:
                 type(pid) is not int or not 0<pid<=0xffffffff or
                 type(observed) not in (int,float) or not math.isfinite(observed) or observed<=0):
                 continue
+            state=self.states.get(session,{})
+            attempt=self.router.ready.get((session,state.get('logon')))
             rows.append({'role':'machine_session_helper','pid':pid,'session_id':session,
-                         'launch_observed_at':observed})
+                         'launch_observed_at':observed,
+                         'last_local_heartbeat_age_seconds':max(0,int(time.monotonic()-attempt[1])) if attempt else None})
         return {'parent_pid':os.getpid(),'parent_role':'machine_supervisor',
                 'helpers':rows,'scope':'local_health_only','observations_not_liveness_proof':True,
                 'launch_blocked_antimalware':getattr(self,'launch_blocked_antimalware',False)}
@@ -491,6 +501,20 @@ class Supervisor:
     def tick(self):
         if time.monotonic() < self.next_scan: return
         self.next_scan = time.monotonic() + 5
+        if self.listener is not None:
+            try:self.listener.check_health()
+            except MachineChannelUnavailable:
+                if self.stop.is_set():return
+                if time.monotonic()<self.channel_retry_after:raise
+                self.channel_retry_after=time.monotonic()+1800
+                # Drain every old instance before binding again with the same
+                # protected router and first-instance/owner checks.
+                try:
+                    self.listener.close()
+                    if self.stop.is_set():return
+                    self.listener=self.platform.listen(self.router)
+                except (OSError,ValueError) as exc:
+                    raise MachineChannelUnavailable('Machine RPC could not be reopened') from exc
         self.sync_collectors()
         # A failed query is unknown, not a synthetic logout of every user.
         try:
@@ -587,21 +611,27 @@ class Supervisor:
         def work():
             try:
                 while not self.stop.is_set():
+                    scan_due=time.monotonic()>=self.next_scan
                     try:self.tick()
                     except (OSError,ValueError) as exc:self.failure('session_cycle',exc)
+                    if scan_due and hasattr(self.stop,'worker_progress'):self.stop.worker_progress(1)
                     self.agent.feature_status['machine_agent'] = self.snapshot()
                     self.stop.wait(1)
             except Exception as exc:
                 # A dead WTS thread must not leave an apparently healthy native
                 # worker sending heartbeats with no IPC listener indefinitely.
-                self.failure('supervisor_thread',exc)
-                self.fatal_error=dict(self.last_error)
-                self.agent.feature_status['machine_agent']=self.snapshot()
+                # Assign the failure before best-effort recording. In particular
+                # a second allocation failure must not strand the parent worker.
+                self.memory_failure=isinstance(exc,MemoryError)
+                self.fatal_error = SUPERVISOR_FAILURE
                 try:
+                    self.failure('supervisor_thread',exc)
+                    self.fatal_error=self.last_error
+                    self.agent.feature_status['machine_agent']=self.snapshot()
                     from .update_client import save
                     save(self.agent.config_path.parent/'machine-startup-failure.json',self.fatal_error)
-                except (OSError,ValueError,AttributeError,TypeError):pass
-                self.stop.set()
+                except (OSError,ValueError,AttributeError,TypeError,MemoryError):pass
+                finally:self.stop.set()
             finally:
                 if self.monitor:self.monitor.close();self.monitor=None
                 for sid, child in list(self.children.items()):

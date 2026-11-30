@@ -38,26 +38,44 @@ def main():
                 secure_directory(owned,allow_empty=True)
                 result=subprocess.run([str(output/'Release/GuardDeskServiceOwnedProbe.exe'),'--owned-recovery-store',owned],stdout=log,stderr=subprocess.STDOUT,timeout=10)
                 if result.returncode:raise ValueError('Owned protected recovery state failed')
+            with tempfile.TemporaryDirectory(prefix='guarddesk-progress-owned-') as owned:
+                secure_directory(owned,allow_empty=True)
+                result=subprocess.run([str(output/'Release/GuardDeskServiceOwnedProbe.exe'),'--owned-progress',owned],stdout=log,stderr=subprocess.STDOUT,timeout=10)
+                if result.returncode:raise ValueError('Owned coordinator progress handles failed')
+            with tempfile.TemporaryDirectory(prefix='guarddesk-watchdog-owned-') as owned:
+                secure_directory(owned,allow_empty=True)
+                result=subprocess.run([str(output/'Release/GuardDeskServiceOwnedProbe.exe'),'--owned-watchdog',owned],stdout=log,stderr=subprocess.STDOUT,timeout=35)
+                if result.returncode:raise ValueError('Owned watchdog recovery failed')
             with tempfile.TemporaryDirectory(prefix='guarddesk-maintenance-owned-') as owned:
                 secure_directory(owned,allow_empty=True)
                 result=subprocess.run([str(output/'Release/GuardDeskServiceOwnedProbe.exe'),'--owned-recovery-maintenance',owned],stdout=log,stderr=subprocess.STDOUT,timeout=10)
                 if result.returncode:raise ValueError('Owned recovery maintenance transaction failed')
         image=output/'Release/GuardDeskService.exe'
         tests=[]
-        for args,expected in [(['--component-info'],0),(['--recovery-help'],0),([],87),(['--owned-child','1'],87),(['--owned-zero'],87),(['--owned-recover'],87),(['--owned-recovery-process'],87),(['--owned-recovery-store','ignored'],87),(['--owned-recovery-maintenance','ignored'],87),(['--device-id','../bad'],87),(['--recovery-reset','--device-id','../bad','--review','security'],87),(['--recovery-reset','--device-id','a'*24,'--review','force'],87)]:
+        for args in (['--owned-watchdog','ignored'],['--owned-watch-worker','stuck','0'],
+                     ['--watchdog-mode','--device-id','a'*24,'--mode','other'],
+                     ['--watchdog-mode','--device-id','../bad','--mode','recover']):
+            check=subprocess.run([str(image),*args],capture_output=True,timeout=10)
+            if check.returncode!=87:raise ValueError('Unexpected watchdog entry')
+            tests.append({'arguments':args,'exit':check.returncode})
+        for args,expected in [(['--component-info'],0),(['--recovery-help'],0),([],87),(['--owned-child','1'],87),(['--owned-progress','ignored'],87),(['--owned-progress-worker'],87),(['--owned-zero'],87),(['--owned-recover'],87),(['--owned-recovery-process'],87),(['--owned-recovery-store','ignored'],87),(['--owned-recovery-maintenance','ignored'],87),(['--device-id','../bad'],87),(['--recovery-reset','--device-id','../bad','--review','security'],87),(['--recovery-reset','--device-id','a'*24,'--review','force'],87)]:
             result=subprocess.run([str(image),*args],capture_output=True,timeout=10)
             if result.returncode!=expected:raise ValueError('Native service entry mismatch')
             tests.append({'arguments':args,'exit':result.returncode})
             if args==['--component-info']:
                 info=json.loads(result.stdout);assert info['recovery_maintenance']==1 and info['rollback_guard']=='service-disabled-v1'
+            if args==['--recovery-help']:assert '--mode observe|recover' in json.loads(result.stdout)['watchdog']
         if not all(digest(ROOT/name)==value for name,value in sources.items()):raise ValueError('Source changed during build')
         report.update(passed=True,sha256=digest(image),entry_tests=tests,owned_lifetime_cases=['cooperative_stop','worker_failure_exit','coordinator_job_not_inherited_by_helper','timeout_owned_job_termination'])
-        report['owned_recovery_cases']=['three_delayed_retries_then_hold','hold_survives_new_host','stop_cancels_wait','simultaneous_stop_keeps_security_hold',
-            'worker_recovers','antimalware_no_retry','invalid_image_no_retry','normal_zero_exit_no_retry','clock_rollback_hold',
-            'unfinished_prior_host_consumes_budget','rolling_window_without_clearing_hold',
-            'state_roundtrip','parent_pin_allows_write_but_denies_delete','single_writer','torn_latest_slot_retains_previous_active_state',
+        report['owned_recovery_cases']=['three_fast_retries_then_slow_retries','recurring_crash_after_stability','stop_cancels_wait','simultaneous_stop_keeps_security_hold',
+            'worker_recovers','antimalware_no_retry','invalid_image_no_retry','normal_zero_exit_no_retry','clock_rollback_rebased',
+            'interrupted_same_boot_charges_once','confirmed_boot_exempt','reserved_wait_resumes','memory_pressure_bounded',
+            'two_independent_progress_handles','watchdog_lane_timeout_and_stability','legacy_journal_upgrade_and_old_reader','state_roundtrip','parent_pin_allows_write_but_denies_delete','single_writer','torn_latest_slot_retains_previous_active_state',
             'persisted_security_marker','hold_roundtrip','hardlink_rejected','corruption_preserved']
         report['owned_recovery_process_cases']=['actual_child_failure_twice_then_normal_exit','actual_stop_event_cancels_wait']
+        report['owned_watchdog_cases']=['observe_default','observe_toggle_live','legacy_worker','one_lane_healthy',
+            'installer_owns_transaction','cooperative_hang','security_exit_preserved','forced_hang_then_replacement',
+            'scm_stop_during_drain_no_retry','invalid_or_linked_opt_in']
         report['owned_maintenance_cases']=['readonly_missing_does_not_create','readonly_snapshot_cannot_save',
             'exhausted_review_preserves_errors_identity_outbox','security_requires_explicit_review',
             'security_review_archives_marker_before_clear','running_service_refused_before_state_change',

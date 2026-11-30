@@ -16,9 +16,19 @@ import sys
 import time
 import uuid
 from ctypes import wintypes as w
+from dataclasses import dataclass
+from .windows_abi import WtsSessionInfo, StartupInfo, ProcessInformation
 
 PIPE_PREFIX=r'\\.\pipe\GuardDesk-DocumentContext-'
 MAX_SESSIONS=8
+
+
+class LastInputInfo(ctypes.Structure):
+    _fields_ = [('size', w.UINT), ('tick', w.DWORD)]
+
+
+class TokenUser(ctypes.Structure):
+    _fields_ = [('sid', w.LPVOID), ('attributes', w.DWORD)]
 
 
 def valid_sample(value,session,now):
@@ -33,9 +43,8 @@ def valid_sample(value,session,now):
 def sample():
     from .remote_windows import interactive_desktop
     kernel=ctypes.WinDLL('kernel32',use_last_error=True);user=ctypes.WinDLL('user32',use_last_error=True)
-    class Last(ctypes.Structure):_fields_=[('size',w.UINT),('tick',w.DWORD)]
-    last=Last();last.size=ctypes.sizeof(last)
-    user.GetLastInputInfo.argtypes=[ctypes.POINTER(Last)];user.GetLastInputInfo.restype=w.BOOL
+    last=LastInputInfo();last.size=ctypes.sizeof(last)
+    user.GetLastInputInfo.argtypes=[ctypes.POINTER(LastInputInfo)];user.GetLastInputInfo.restype=w.BOOL
     kernel.GetTickCount.restype=w.DWORD
     kernel.ProcessIdToSessionId.argtypes=[w.DWORD,ctypes.POINTER(w.DWORD)]
     user.GetForegroundWindow.restype=w.HWND
@@ -94,7 +103,6 @@ def run_helper(pipe,parent_pid):
 
 
 def token_sid(token):
-    class User(ctypes.Structure):_fields_=[('sid',w.LPVOID),('attributes',w.DWORD)]
     api=ctypes.WinDLL('advapi32',use_last_error=True);kernel=kernel_api();size=w.DWORD()
     api.GetTokenInformation.argtypes=[w.HANDLE,ctypes.c_int,w.LPVOID,w.DWORD,ctypes.POINTER(w.DWORD)]
     api.ConvertSidToStringSidW.argtypes=[w.LPVOID,ctypes.POINTER(w.LPWSTR)]
@@ -102,7 +110,7 @@ def token_sid(token):
     if not 0<size.value<65536:raise OSError('Invalid token information size')
     buffer=ctypes.create_string_buffer(size.value);text=w.LPWSTR()
     if not api.GetTokenInformation(token,1,buffer,size,ctypes.byref(size)):raise ctypes.WinError(ctypes.get_last_error())
-    if not api.ConvertSidToStringSidW(ctypes.cast(buffer,ctypes.POINTER(User)).contents.sid,ctypes.byref(text)):raise ctypes.WinError(ctypes.get_last_error())
+    if not api.ConvertSidToStringSidW(ctypes.cast(buffer,ctypes.POINTER(TokenUser)).contents.sid,ctypes.byref(text)):raise ctypes.WinError(ctypes.get_last_error())
     try:return text.value
     finally:kernel.LocalFree(text)
 
@@ -165,17 +173,14 @@ def launch(session):
     try:ensure_installed_runtime()
     except OSError as exc:
         exc.context_stage='runtime_permissions';raise
-    class Startup(ctypes.Structure):
-        _fields_=[('cb',w.DWORD),('reserved',w.LPWSTR),('desktop',w.LPWSTR),('title',w.LPWSTR),('x',w.DWORD),('y',w.DWORD),('xs',w.DWORD),('ys',w.DWORD),('xc',w.DWORD),('yc',w.DWORD),('fill',w.DWORD),('flags',w.DWORD),('show',w.WORD),('reserved2',w.WORD),('reserved_ptr',w.LPVOID),('stdin',w.HANDLE),('stdout',w.HANDLE),('stderr',w.HANDLE)]
-    class Process(ctypes.Structure):_fields_=[('process',w.HANDLE),('thread',w.HANDLE),('pid',w.DWORD),('tid',w.DWORD)]
     wts=ctypes.WinDLL('wtsapi32',use_last_error=True);adv=ctypes.WinDLL('advapi32',use_last_error=True);api=kernel_api()
     wts.WTSQueryUserToken.argtypes=[w.ULONG,ctypes.POINTER(w.HANDLE)]
-    adv.CreateProcessAsUserW.argtypes=[w.HANDLE,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,ctypes.POINTER(Startup),ctypes.POINTER(Process)]
-    token=w.HANDLE();channel=None;process=Process()
+    adv.CreateProcessAsUserW.argtypes=[w.HANDLE,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,ctypes.POINTER(StartupInfo),ctypes.POINTER(ProcessInformation)]
+    token=w.HANDLE();channel=None;process=ProcessInformation()
     if not wts.WTSQueryUserToken(session,ctypes.byref(token)):
         exc=ctypes.WinError(ctypes.get_last_error());exc.context_stage='user_token';raise exc
     try:
-        channel=Channel(token_sid(token));startup=Startup();startup.cb=ctypes.sizeof(startup);startup.desktop='winsta0\\default'
+        channel=Channel(token_sid(token));startup=StartupInfo();startup.cb=ctypes.sizeof(startup);startup.desktop='winsta0\\default'
         command=ctypes.create_unicode_buffer(subprocess.list2cmdline([str(exe),'document-session-context','--pipe',channel.pipe,'--parent',str(os.getpid())]))
         if not adv.CreateProcessAsUserW(token,str(exe),command,None,None,False,0x08000000,None,str(exe.parent),ctypes.byref(startup),ctypes.byref(process)):
             exc=ctypes.WinError(ctypes.get_last_error());exc.context_stage='create_user_process';raise exc
@@ -210,9 +215,8 @@ def user_session_states(rows):
 
 def session_states():
     """WTS metadata only: no DNS, account inventory or subprocess per poll."""
-    class Info(ctypes.Structure):_fields_=[('id',w.DWORD),('station',w.LPWSTR),('state',ctypes.c_int)]
-    api=ctypes.WinDLL('wtsapi32',use_last_error=True);values=ctypes.POINTER(Info)();count=w.DWORD()
-    api.WTSEnumerateSessionsW.argtypes=[w.HANDLE,w.DWORD,w.DWORD,ctypes.POINTER(ctypes.POINTER(Info)),ctypes.POINTER(w.DWORD)]
+    api=ctypes.WinDLL('wtsapi32',use_last_error=True);values=ctypes.POINTER(WtsSessionInfo)();count=w.DWORD()
+    api.WTSEnumerateSessionsW.argtypes=[w.HANDLE,w.DWORD,w.DWORD,ctypes.POINTER(ctypes.POINTER(WtsSessionInfo)),ctypes.POINTER(w.DWORD)]
     api.WTSFreeMemory.argtypes=[w.LPVOID]
     if not api.WTSEnumerateSessionsW(None,0,1,ctypes.byref(values),ctypes.byref(count)):raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -221,12 +225,40 @@ def session_states():
     finally:api.WTSFreeMemory(values)
 
 
+@dataclass
+class HelperRetry:
+    logon: int
+    delay: int = 0
+    after: float = 0
+    healthy_since: float | None = None
+
+
 class Context:
-    def __init__(self):
+    def __init__(self, agent=None):
         self.channels={};self.samples={};self.states={};self.next_scan=0;self.retry={};self.errors=0;self.query_ok=False;self.last_error=None
+        self.agent = agent
+        self.launch_blocked_winerror = None
     def failure(self,operation,exc):
         self.errors+=1
         self.last_error={'operation':getattr(exc,'context_stage',operation),'winerror':getattr(exc,'winerror',None),'error_type':type(exc).__name__,'time':time.time()}
+    def helper_failed(self, sid, operation, exc):
+        self.failure(operation, exc)
+        error = getattr(exc, 'winerror', None)
+        if operation == 'launch' and getattr(exc, 'context_stage', None) == 'create_user_process' and error in (225, 226):
+            # Every session launches the same installed executable. Keep the
+            # rejection even if policy changes close the current channels.
+            self.launch_blocked_winerror = error
+            if self.agent is not None:
+                from .service_recovery import persist_security_hold
+                try:
+                    persist_security_hold(self.agent, error)
+                except (OSError, ValueError) as hold_error:
+                    self.failure('persist_security_hold', hold_error)
+            return
+        retry = self.retry.setdefault(sid, HelperRetry(self.states[sid]['logon']))
+        retry.delay = min(600, max(30, 2 * retry.delay))
+        retry.after = time.monotonic() + retry.delay
+        retry.healthy_since = None
     def close(self):
         for channel in self.channels.values():channel.close()
         self.channels.clear();self.samples.clear();self.states.clear();self.retry.clear();self.query_ok=False;self.next_scan=0
@@ -240,13 +272,20 @@ class Context:
             for sid in list(self.channels):
                 state=self.states.get(sid,{})
                 if not state.get('active') or state.get('locked') or state.get('query_failed') or previous.get(sid,{}).get('logon')!=state.get('logon'):
-                    self.channels.pop(sid).close();self.samples.pop(sid,None);self.retry.pop(sid,None)
+                    self.channels.pop(sid).close();self.samples.pop(sid,None)
+                    if sid in self.retry:
+                        self.retry[sid].healthy_since = None
+            if self.query_ok:
+                for sid, retry in list(self.retry.items()):
+                    state = self.states.get(sid)
+                    if state is None or (not state.get('query_failed') and state['logon'] != retry.logon):
+                        del self.retry[sid]
             for sid,state in self.states.items():
-                if not sid or not state['active'] or state['locked'] or state.get('query_failed') or sid in self.channels or time.monotonic()<self.retry.get(sid,0):continue
-                self.retry[sid]=time.monotonic()+30
+                if self.launch_blocked_winerror is not None:break
+                if not sid or not state['active'] or state['locked'] or state.get('query_failed') or sid in self.channels:continue
+                if sid in self.retry and time.monotonic() < self.retry[sid].after:continue
                 try:self.channels[sid]=launch(sid)
-                except OSError as exc:self.failure('launch',exc)
-            self.retry={sid:stamp for sid,stamp in self.retry.items() if sid in self.states}
+                except OSError as exc:self.helper_failed(sid,'launch',exc)
         for sid,channel in list(self.channels.items()):
             try:
                 for value in channel.poll():
@@ -255,10 +294,16 @@ class Context:
                     if not valid_sample(value,sid,time.time()):raise ValueError('Invalid session context')
                     history=self.samples.setdefault(sid,collections.deque(maxlen=20))
                     if history and value['time']<=history[-1]['time']:raise ValueError('Replayed session context')
+                    retry = self.retry.get(sid)
+                    if retry is not None:
+                        now = time.monotonic()
+                        if retry.healthy_since is None or not history or value['time'] - history[-1]['time'] > 3:
+                            retry.healthy_since = now
+                        elif now - retry.healthy_since >= 60:
+                            del self.retry[sid]
                     history.append(value)
             except (OSError,ValueError) as exc:
-                self.failure('pipe_or_sample',exc);channel.close();self.channels.pop(sid,None);self.samples.pop(sid,None)
-                self.retry[sid]=time.monotonic()+30
+                self.helper_failed(sid,'pipe_or_sample',exc);channel.close();self.channels.pop(sid,None);self.samples.pop(sid,None)
     def classify(self,details,occurred,seconds):
         sid=details.get('process_session_id');state=self.states.get(sid)
         if details.get('process_identity_status')!='creation_time_checked' or not state:return 'context_unavailable',None
@@ -283,4 +328,5 @@ class Context:
     def status(self):
         return {'sessions':len(self.states),'active_sessions':sum(bool(s['active'] and not s['locked']) for s in self.states.values()),'session_query_available':self.query_ok or bool(self.states),
                 'helpers':len(self.channels),'fresh_samples':sum(bool(v and 0<=time.time()-v[-1]['time']<3) for v in self.samples.values()),'errors':self.errors,'last_error':self.last_error,
+                'launch_blocked_winerror':self.launch_blocked_winerror,
                 'session_query_failures':sum(bool(s.get('query_failed')) for s in self.states.values())}

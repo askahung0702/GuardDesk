@@ -173,7 +173,7 @@ class ProtectedStageTest(unittest.TestCase):
                 jid='2'*32;stage,backup,failed=adapter.paths(jid)
                 if not interrupted:stage.mkdir();(stage/'GuardDesk.exe').write_bytes(b'new')
                 state={'job_id':jid,'old_version':__version__,'old_files':{'GuardDesk.exe':hashlib.sha256(b'old').hexdigest()}}
-                with patch('guarddesk.update_native.protected_tree'),patch.object(adapter,'stop'),patch.object(adapter,'start'),patch.object(adapter,'version',return_value=__version__),patch.object(adapter,'health',return_value=True):
+                with patch('guarddesk.update_native.protected_tree'),patch('guarddesk.installer_trust.verify_programs'),patch.object(adapter,'stop'),patch.object(adapter,'start'),patch.object(adapter,'version',return_value=__version__),patch.object(adapter,'health',return_value=True):
                     if interrupted:
                         with self.assertRaises(FileNotFoundError):adapter.switch(state)
                     else:
@@ -229,8 +229,12 @@ class ProtectedStageTest(unittest.TestCase):
                 for name,blob in contents.items():package.writestr(name,blob)
             manifest={'format':1,'version':__version__,'architecture':'windows-x64','sha256':packages.file_hash(archive),'bytes':archive.stat().st_size,'files':{n:hashlib.sha256(b).hexdigest() for n,b in contents.items()}}
             adapter=object.__new__(refresh.WindowsAdapter);adapter.program=root;adapter.root=data;adapter.native=native
-            with patch('guarddesk.update_native.protected_tree'),patch('guarddesk.updater_refresh.probe',return_value=__version__) as probe:
-                adapter.stage({'id':jid},manifest);probe.assert_called_once()
+            with patch('guarddesk.update_native.protected_tree'),patch('guarddesk.installer_trust.verify_programs') as signer,patch('guarddesk.update_native.probe',return_value=__version__) as probe:
+                signer.side_effect=PermissionError('untrusted publisher')
+                with self.assertRaises(PermissionError):adapter.stage({'id':jid},manifest)
+                probe.assert_not_called()
+                signer.side_effect=None
+                adapter.stage({'id':jid},manifest);probe.assert_called_once_with(adapter.paths(jid)[0])
                 (native/'GuardDesk.exe').write_bytes(b'tampered')
                 with self.assertRaises(ValueError):adapter.stage({'id':jid},manifest)
                 self.assertEqual(probe.call_count,1)

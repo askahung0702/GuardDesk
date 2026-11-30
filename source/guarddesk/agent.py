@@ -90,7 +90,8 @@ class Agent:
         self.assets={};self._next_software=0;self._next_inventory=0
         self._snapshot=None;self._policy_cache=None;self._policy_stamp=None;self._policy_checked=0
         self._policy_lock=threading.Lock()
-        from .performance import ProcessSampler
+        from .performance import ProcessSampler, MemoryPressure
+        self._memory_pressure=MemoryPressure()
         self._process_sampler=ProcessSampler()
         self._opener=None
         self._inventory_upload=InventoryUpload()
@@ -260,7 +261,8 @@ class Agent:
             return self.receive_policy(old,result,{})
         ack = old.get('version',0)
         now=time.monotonic()
-        if refresh_inventory and (not self.assets or now>=self._next_inventory):
+        limited=self._memory_pressure.active()
+        if refresh_inventory and (not self.assets or (not limited and now>=self._next_inventory)):
             full=not self.assets or now>=self._next_software
             assets=inventory(self.root) if full else inventory(self.root,include_software=False)
             if not full:
@@ -377,6 +379,10 @@ class Agent:
 
     def _flush_batches(self,max_batches,require_empty,pause,stop):
         sent=0
+        limited=not require_empty and self._memory_pressure.active()
+        row_limit=25 if limited else 100
+        byte_limit=65536 if limited else 262144
+        priority_limit=row_limit//4
         for _ in range(max_batches):
             if stop is not None and stop.is_set():break
             with self.db() as db:
@@ -388,25 +394,28 @@ class Agent:
                     return {'sent':sent,'pending':bool(db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())}
                 rows=[];size=0
                 priority=[];priority_bytes=0
-                urgent = list(db.execute(f'SELECT event_id,payload FROM outbox WHERE {event_upload.URGENT} ORDER BY created,event_id LIMIT 12'))
-                preferred = db.execute('SELECT o.event_id,o.payload FROM outbox_priority p JOIN outbox o ON o.event_id=p.event_id ORDER BY p.created,p.event_id LIMIT 25')
+                urgent = list(db.execute(f'SELECT event_id,payload FROM outbox WHERE {event_upload.URGENT} ORDER BY created,event_id LIMIT ?', (priority_limit//2,)))
+                preferred = db.execute('SELECT o.event_id,o.payload FROM outbox_priority p JOIN outbox o ON o.event_id=p.event_id ORDER BY p.created,p.event_id LIMIT ?', (priority_limit,))
                 preferred_ids = set()
                 for row in urgent + list(preferred):
                     if row[0] in preferred_ids:continue
                     length=len(row[1].encode('utf-8'))
-                    if priority and priority_bytes+length>65536:break
+                    if priority and priority_bytes+length>byte_limit//4:break
                     priority.append(row);priority_bytes+=length
                     preferred_ids.add(row[0])
-                    if len(priority)>=25:break
+                    if len(priority)>=priority_limit:break
                 ordinary=list(db.execute('SELECT event_id,payload FROM outbox WHERE event_id NOT IN '
-                                         '(SELECT event_id FROM document_save_pending) ORDER BY created,event_id LIMIT 100'))
+                                         '(SELECT event_id FROM document_save_pending) ORDER BY created,event_id LIMIT ?', (row_limit,)))
                 seen=set()
-                for row in priority+ordinary:
+                # During pressure even an oversized oldest event must make progress
+                # while new priority events keep arriving. The send loop deduplicates.
+                ordered=(ordinary[:1] if limited else [])+priority+ordinary
+                for row in ordered:
                     if row[0] in seen:continue
                     length=len(row[1].encode('utf-8'))
-                    if rows and size+length>262144:break
+                    if rows and size+length>byte_limit:break
                     rows.append(row);seen.add(row[0]);size+=length
-                    if len(rows)>=100:break
+                    if len(rows)>=row_limit:break
                 if not rows:
                     pending = bool(db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
                     if pending and require_empty:

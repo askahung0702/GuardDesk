@@ -192,12 +192,37 @@ def verify_task(raw, executable, config, role):
         if os.path.normcase(action[0].findtext('t:Command',namespaces=ns) or '')!=os.path.normcase(str(executable)) or (action[0].findtext('t:Arguments',namespaces=ns) or '')!='update-service --config "'+str(config)+'"':raise OSError('既有更新工作不符，保留原工作')
 
 
-from .protected_files import ProtectedFiles
+from .protected_files import ProtectedFiles, verify_private_parent
 
 class Windows(ProtectedFiles):
     """Only fixed system tools and explicit trusted paths; no command shell."""
 
-    def tree(self,path):protected_tree(path)
+    def tree(self,path):
+        from .native_browser_identity import protected_browser_image
+        protected_browser_image(path)
+        protected_tree(path)
+
+    def data_tree(self, path):
+        from .source_permissions import WindowsSecurity, validate_descriptor, SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER
+        data = folder(35)
+        path = packages.plain(path)
+        if path.parent != data / 'USBControl' or not re.fullmatch('[0-9a-f]{24}', path.name) or len(path.parents) > 16:
+            raise ValueError('既有端點資料目錄路徑不正確')
+        common_data = data.parent
+        security = WindowsSecurity()
+        trusted = {SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER}
+        for ancestor in reversed(common_data.parents):
+            validate_descriptor(ancestor, *security.descriptor(ancestor), trusted, ancestor=True)
+        verify_private_parent(common_data, security)
+        protected_tree(data, recursive=False)
+        protected_tree(path.parent, recursive=False)
+        protected_tree(path)
+
+    def verify_programs(self,path):
+        from .installer_trust import verify_programs
+        try: verify_programs(path)
+        except (OSError, ValueError) as exc:
+            raise PermissionError('GUARDDESK_STAGE=installer_trust\n受保護程式的簽章或公司發行者未能確認，請 MIS 核對現有版本。') from exc
 
     def public_runtime(self,stage):
         from .context_permissions import prepare_staged_runtime
@@ -332,6 +357,8 @@ def install(config,action,source,platform=None,*,remote_test=False):
     from .single_instance import machine_instance
     if os.name!='nt' or not is_admin():raise PermissionError('受保護安裝需要 Windows UAC 核准')
     if action not in ('Install','Uninstall','Status'):raise ValueError('安裝動作不正確')
+    from .installer_trust import require_staged_runtime
+    require_staged_runtime(source)
     config=packages.plain(config);settings=read_json(config)
     did=settings.get('device_id')
     if not isinstance(did,str) or not re.fullmatch('[0-9a-f]{24}',did):raise ValueError('端點識別碼不正確')
@@ -374,9 +401,11 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
         if ('\\'+name).casefold() in existing:
             raw=ops.query(name);verify_lifecycle(raw,paths[role]/'GuardDesk.exe',protected,role);prior[role]=raw
     if action=='Install' and any(n.startswith('\\guarddesk-usbcontrol-') and n!=('\\'+names['native']).casefold() for n in existing):raise OSError('已有其他端點身分的原生工作；請 MIS 核對，不自動覆寫')
-    if root.exists():ops.tree(root)
+    if root.exists():ops.data_tree(root)
     for path in paths.values():
-        if path.exists():ops.tree(path)
+        if path.exists():
+            ops.tree(path)
+            if action != 'Status': ops.verify_programs(path)
     old={}
     if protected.exists():
         old=read_json(protected)
@@ -406,17 +435,23 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
     if (config.parent/'windows/usb-managed.json').exists():raise OSError('已有舊式手動 USB 控制，請 MIS 先核對與還原')
     entries,total=source_files(source);source=packages.plain(source)
     ca=None
+    ca_bytes=None
     if settings.get('ca'):
         ca=Path(settings['ca'])
         if not ca.is_absolute():ca=config.parent.parent.parent/ca
+        if ca.drive.startswith('\\\\') or ca.name.casefold() not in ('guarddesk-ca.pem','company-ca.pem'):
+            raise ValueError('端點 CA 必須使用本機安裝憑證檔')
         ca=packages.plain(ca)
-        if ca.stat().st_size>65536 or b'PRIVATE KEY' in ca.read_bytes():raise ValueError('端點 CA 格式不正確')
+        with ca.open('rb') as stream: ca_bytes = stream.read(65537)
+        if len(ca_bytes)>65536 or b'PRIVATE KEY' in ca_bytes:raise ValueError('端點 CA 格式不正確')
+    from .installer_trust import require_enrollment_authority
+    require_enrollment_authority(settings,ca_bytes)
     browser_trust=settings.get('browser_trust') or (old.get('browser_trust') if protected.exists() else None)
     if browser_trust:
         if protected.exists() and old.get('browser_trust') not in (None,browser_trust):raise ValueError('Browser CA trust migration requires MIS review')
         from .browser_trust import verify
         if not ca:raise ValueError('Original pinned CA required for browser trust')
-        verify(browser_trust,settings['update_key'],settings['server'],ca.read_bytes(),browser)
+        verify(browser_trust,settings['update_key'],settings['server'],ca_bytes,browser)
     if shutil.disk_usage(program.parent).free<2*total+64*1024*1024:raise OSError('安裝磁碟空間不足，未停止原工作')
     for path in (program,data,data/'USBControl',root):ops.protect(path,create=True)
     unused=root/'unused-watch';ops.protect(unused,create=True)
@@ -468,6 +503,7 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
                 ops.protect(dest)
                 if packages.file_hash(dest)!=digest:raise OSError('複製後程式雜湊不符，未切換原程式')
             ops.tree(stage)
+            ops.verify_programs(stage)
             if trial and role=='native':
                 # Public code RX is installation work, never a startup repair.
                 # Complete on the verified stage before stopping any old task.
@@ -492,7 +528,7 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
             if target.exists():
                 backup=program/(target.name+'.install-backup-'+nonce);rename_protected(target,backup);backups[role]=backup
             rename_protected(stages[role],target);switched.append(role)
-        if ca:ops.write(root/'company-ca.pem',ca.read_bytes())
+        if ca:ops.write(root/'company-ca.pem',ca_bytes)
         ops.write(protected,encode(new))
         if browser_trust:
             progress('browser_trust');trust_attempted=True

@@ -18,7 +18,7 @@ class DocumentWorker:
         self.read_report={'status':'waiting_retry'}
         from .file_access import Filter,OpenReducer
         from .document_context import Context
-        self.context=Context();self.access_filter=Filter(self.context);self.open_reducer=OpenReducer();self.filtered_access={}
+        self.context=Context(agent);self.access_filter=Filter(self.context);self.open_reducer=OpenReducer();self.filtered_access={}
         self.pending_access=collections.OrderedDict()
         from .document_queue import CandidateQueue
         self.candidate_queue=CandidateQueue(agent)

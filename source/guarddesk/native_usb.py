@@ -210,8 +210,11 @@ class UsbWorker:
             # re-applied less often offline than online.
             from .transport_errors import Backoff
             gate=Backoff(5,30)
+            completed_round=False
             try:
                 while not stop.is_set():
+                    if completed_round and hasattr(stop,'worker_progress'):stop.worker_progress(0)
+                    completed_round=True
                     try:
                         if self.agent.idle_revision:
                             try:self.idle_cycle(companion)
@@ -238,6 +241,7 @@ class UsbWorker:
                                     from .remote_trial import native_diagnostics,session_diagnostics
                                     health['native_remote']=native_diagnostics(self.machine_sessions)
                                     health['session_startup']=session_diagnostics(self.machine_sessions.snapshot())
+                                    health['process_diagnostics']=self.machine_sessions.local_process_diagnostics()
                                 save(self.agent.config_path.parent/'native-health.json',health)
                             next_sync=time.monotonic()+30;gate.success()
                         elif companion:

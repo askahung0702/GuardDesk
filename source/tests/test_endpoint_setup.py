@@ -38,6 +38,8 @@ def program(root):
 
 class EndpointSetupTest(unittest.TestCase):
     def setUp(self):
+        from tools.development_host_policy import require_fixture_host
+        require_fixture_host()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

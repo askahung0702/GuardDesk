@@ -4,6 +4,14 @@ from pathlib import Path
 from tools.development_host_policy import require_center_test_host
 
 class DevelopmentHostPolicyTest(unittest.TestCase):
+    def test_direct_download_and_setup_fixtures_check_policy_before_temporary_directory(self):
+        from unittest.mock import patch
+        from test_endpoint_setup import EndpointDownloadTest, EndpointSetupTest
+        for fixture in (EndpointDownloadTest, EndpointSetupTest):
+            with self.subTest(fixture=fixture.__name__), patch('tools.development_host_policy.require_fixture_host', side_effect=PermissionError('disabled')), patch('tempfile.TemporaryDirectory') as directory:
+                with self.assertRaisesRegex(PermissionError, 'disabled'):
+                    fixture().setUp()
+                directory.assert_not_called()
     def test_explicit_development_retirement_rejects_before_creating_fixtures(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);marker=root/'DEVELOPMENT-HOST-POLICY.json'

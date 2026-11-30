@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from . import __version__
 from . import update_packages as packages
-from .update_client import save,probe,verify_tree,storage_budget,remove_managed,failure_details
+from .update_client import save,verify_tree,storage_budget,remove_managed,failure_details
+from .update_native import probe_verified_programs, verify_update_programs
 
 IN_PROGRESS=('prepared','stopping','switching','starting')
 
@@ -65,13 +66,12 @@ class WindowsAdapter:
         args.text='usb-worker --extended --config "'+str(self.agent.config_path)+'"'
         validate_task(ET.tostring(root),self.current/'GuardDesk.exe',self.agent.config_path)
 
-    def version(self):return probe(self.current)
+    def version(self):return probe_verified_programs(self.current)
     def paths(self,jid):
         if not isinstance(jid,str) or not re.fullmatch('[0-9a-f]{32}',jid):raise ValueError('維護工作身分不正確')
         return tuple(packages.plain(self.program/(prefix+jid)) for prefix in ('Updater.stage-','Updater.rollback-','Updater.failed-'))
     def baseline(self):
-        from .update_native import protected_tree
-        protected_tree(self.current)
+        verify_update_programs(self.current)
         return {p.relative_to(self.current).as_posix():packages.file_hash(p) for p in self.current.rglob('*') if p.is_file()}
     def stage(self,job,manifest):
         from .update_native import protected_tree
@@ -83,7 +83,7 @@ class WindowsAdapter:
             archive=packages.plain(self.root/job['id']/'package.zip');protected_tree(archive.parent)
             packages.extract(archive,manifest,stage)
         protected_tree(stage);verify_tree(stage,manifest)
-        if probe(stage)!=manifest['version']:raise OSError('更新器程式版本不符')
+        if probe_verified_programs(stage)!=manifest['version']:raise OSError('更新器程式版本不符')
     def stop(self):
         from .update_native import task_command
         from .single_instance import machine_instance
@@ -103,11 +103,11 @@ class WindowsAdapter:
         stage,backup,_=self.paths(state['job_id'])
         from .update_native import protected_tree
         from .update_windows import rename_protected
-        for path in (self.current,stage):protected_tree(path)
+        protected_tree(self.current);verify_update_programs(stage)
         rename_protected(self.current,backup);rename_protected(stage,self.current)
     def start(self):
-        from .update_native import task_command,protected_tree
-        protected_tree(self.current);self.validate_task();task_command(self.name,'/Run')
+        from .update_native import task_command
+        verify_update_programs(self.current);self.validate_task();task_command(self.name,'/Run')
     def health(self,version,started,timeout=45):
         from .update_native import process_image
         deadline=time.monotonic()+timeout
@@ -122,11 +122,12 @@ class WindowsAdapter:
         from .update_windows import rename_protected
         stage,backup,failed=self.paths(state['job_id'])
         if backup.exists():
-            self.stop()
             from .update_native import protected_tree
             protected_tree(backup)
             actual={p.relative_to(backup).as_posix():packages.file_hash(p) for p in backup.rglob('*') if p.is_file()}
             if actual!=state['old_files']:raise OSError('更新器回復備份不符，保留現場')
+            verify_update_programs(backup)
+            self.stop()
             if self.current.exists():
                 if failed.exists():raise OSError('更新器失敗備份衝突')
                 rename_protected(self.current,failed)

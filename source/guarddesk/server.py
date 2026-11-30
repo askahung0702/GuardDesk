@@ -25,6 +25,7 @@ from . import native_usb
 from . import remote
 from . import removal
 from . import heartbeat_mode
+from . import defender_incident
 from . import deployment
 from . import updates
 from . import software
@@ -705,6 +706,8 @@ class Handler(BaseHTTPRequestHandler):
                 policy_progress.touch(db,device)
             if path == '/api/agent/heartbeat' and 'native_idle_revision' in body:
                 return {'heartbeat_only':False},headers,mime
+            if path == '/api/agent/updates/defender-diagnostic':
+                return defender_incident.observe(db,device,body,time.time()),headers,mime
             if path in ('/api/agent/software/poll','/api/agent/software/authorize','/api/agent/software/result','/api/agent/software/state'):
                 return software.agent_route(self.server.store,db,device,path,body),headers,mime
             if path=='/api/agent/uninstall/prepare-files':
@@ -781,7 +784,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(400, "心跳欄位不正確")
                 if body.get('idle_heartbeat') is True:
                     current=management.ControlPlane(db).bundle(dict(device))
-                    db.execute('UPDATE devices SET last_seen=? WHERE id=?',(time.time(),device['id']))
+                    now=time.time()
+                    db.execute('UPDATE devices SET last_seen=? WHERE id=?',(now,device['id']))
+                    defender_incident.heartbeat(db,device,now)
                     return {'policy':agent_policy_wire(current),'server_time':time.time()},headers,mime
                 previous_name = device['name']
                 reported_name = inventory.get('hostname')
@@ -795,10 +800,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     inventory.pop('hostname', None)
                 current = management.ControlPlane(db).bundle({**dict(device),'name':name,'inventory':inventory})
+                now=time.time()
                 db.execute('UPDATE devices SET name=?, registered_name=?, last_seen=?, policy_version=?, '
                            'policy_fingerprint=?, inventory=?, last_address=? WHERE id=?',
-                           (name, registered_name, time.time(), ack, fingerprint, canonical(inventory),
+                           (name, registered_name, now, ack, fingerprint, canonical(inventory),
                             self.client_address[0], device['id']))
+                defender_incident.heartbeat(db,device,now)
                 if name != previous_name:
                     Store.event(db, device['id'], 'device.hostname_changed', 'info',
                                 {'previous_name':previous_name,'name':name})
@@ -1009,13 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
             stats = None if parse_qs(urlsplit(self.path).query).get('stats')==['0'] else overview_stats(db,now)
             return {"devices": devices, "stats": stats, "policy": Store.policy(db), "server_time": now,**plane.catalog(devices)}, headers, mime
         if method=='GET' and path=='/api/device-detail':
+            from . import fleet
             params=parse_qs(urlsplit(self.path).query);device_id=params.get('device_id',[''])[0]
-            row=db.execute('SELECT id,name,registered_name,department,last_seen,policy_version,policy_fingerprint,revoked,inventory,group_id,management_revision,last_address,enrolled_at,last_contact,heartbeat_only,mode_revision,mode_ack,last_offline_seconds FROM devices WHERE id=?',(device_id,)).fetchone()
+            row=db.execute('SELECT id,name,registered_name,department,last_seen,policy_version,policy_fingerprint,revoked,inventory,group_id,management_revision,last_address,enrolled_at,last_contact,heartbeat_only,mode_revision,mode_ack,last_offline_seconds,defender_health FROM devices WHERE id=?',(device_id,)).fetchone()
             if not row:raise APIError(404,'找不到端點')
             device=dict(row);device['inventory']=json.loads(device['inventory'])
-            device['status']='revoked' if device['revoked'] else 'online' if time.time()-device['last_seen']<90 else 'offline'
-            device['availability']=policy_progress.availability(device)
-            device['offline_days']=policy_progress.offline_days(device)
+            fleet.set_health(device,time.time())
             plane=management.ControlPlane(db);effective=plane.bundle(device)
             device['native_usb']=native_usb.snapshot(db,device['id'],effective['body']['usb_mode'])
             ext=db.execute('SELECT body,received FROM extended_status WHERE device_id=?',(device['id'],)).fetchone()

@@ -18,6 +18,76 @@ from guarddesk.upload_proxy import GuardProxy
 from guarddesk.windows_controls import WindowsControls
 
 
+@unittest.skipUnless(os.name == 'nt', 'Windows ABI')
+class WindowsAbiLifetimeTest(unittest.TestCase):
+    def test_periodic_native_calls_reuse_pointer_target_types(self):
+        import ctypes
+        from ctypes import wintypes as w
+        from unittest.mock import Mock
+        from guarddesk import document_context, identity, machine_agent_windows, windows_sessions
+        from guarddesk.performance import ProcessSampler
+
+        # Synthetic WTS data and denied user token. Do not query another
+        # session, impersonate a user, launch a process or read desktop input.
+        api = Mock()
+        api.WTSEnumerateSessionsW.return_value = False
+        api.ProcessIdToSessionId.return_value = False
+        api.WTSQueryUserToken.return_value = False
+        api.ConvertSidToStringSidW.return_value = False
+        api.GetTickCount64.return_value = 1000
+        report = ctypes.create_string_buffer(4096)
+        w.DWORD.from_buffer(report).value = 1
+        def session_data(server, session, kind, output, size):
+            output._obj.value = ctypes.addressof(report)
+            size._obj.value = len(report)
+            return True
+        def token_data(token, kind, data, length, size):
+            size._obj.value = 32
+            return True
+        api.WTSQuerySessionInformationW.side_effect = session_data
+        api.GetTokenInformation.side_effect = token_data
+        platform = object.__new__(machine_agent_windows.Platform)
+        sampler = ProcessSampler()
+        calls = (
+            sampler.sample, document_context.sample, document_context.session_states,
+            lambda: document_context.token_sid(0), lambda: windows_sessions.session_information(0),
+            identity.session_metadata, lambda: platform.launch(1, {}, None),
+        )
+        pointer = ctypes.POINTER
+        observed = set()
+        def observe(target):
+            if target.__module__.startswith('guarddesk.'):
+                observed.add(target)
+            return pointer(target)
+
+        with (patch('ctypes.POINTER', observe), patch('ctypes.WinDLL', return_value=api),
+              patch.object(identity, 'current_account', return_value='fixture'),
+              patch.object(identity.socket, 'getaddrinfo', return_value=[]),
+              patch.object(identity.uuid, 'getnode', return_value=1)):
+            for call in calls:
+                with self.subTest(call=call):
+                    first = None
+                    for _ in range(4):
+                        observed.clear()
+                        try:
+                            call()
+                        except OSError:
+                            pass  # Intentional unavailable WTS/token replies.
+                        self.assertTrue(observed)
+                        if first is None:
+                            first = observed.copy()
+                        self.assertEqual(first, observed)
+        api.CreateProcessAsUserW.assert_not_called()
+
+    def test_statistics_read_current_test_process_counters(self):
+        from guarddesk.performance import ProcessSampler
+        sampler = ProcessSampler()
+        for _ in range(4):
+            result = sampler.sample()
+            self.assertGreater(result['private_bytes'], 0)
+            self.assertGreater(result['working_set_bytes'], 0)
+
+
 class PerformanceTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name);self.watch=self.root/'documents';self.watch.mkdir()
@@ -94,7 +164,7 @@ class PerformanceTest(unittest.TestCase):
         with self.agent.db() as db:
             for n in range(240):self.agent.queue('test.event',{'n':n},db=db)
         def accept(path,body):return {'accepted':[e['event_id'] for e in body['events']]}
-        with patch.object(self.agent,'call',side_effect=accept) as send:
+        with patch.object(self.agent._memory_pressure,'active',return_value=False),patch.object(self.agent,'call',side_effect=accept) as send:
             result=self.agent.flush(max_batches=1,require_empty=False)
             self.assertEqual(result,{'sent':100,'pending':True});self.assertEqual(send.call_count,1)
         self.assertEqual(self.agent.queue_status()['pending'],140)
@@ -110,7 +180,8 @@ class PerformanceTest(unittest.TestCase):
             for n in range(40):self.agent.queue('web.navigation',{'url':'https://example.com/'+str(n)},db=db)
         batches=[]
         def accept(path,body):batches.append(body['events']);return {'accepted':[e['event_id'] for e in body['events']]}
-        with patch.object(self.agent,'call',side_effect=accept):self.agent.flush(max_batches=1,require_empty=False)
+        with patch.object(self.agent._memory_pressure,'active',return_value=False),patch.object(self.agent,'call',side_effect=accept):
+            self.agent.flush(max_batches=1,require_empty=False)
         self.assertEqual(sum(e['kind']=='web.navigation' for e in batches[0]),25)
         self.assertEqual(sum(e['kind']=='file.created' for e in batches[0]),75)
         self.assertEqual(self.agent.queue_status()['pending'],240)

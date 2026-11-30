@@ -55,13 +55,11 @@ def preflight(config,settings,source,*,staging=False):
 
 
 def run(check_only=False):
-    from .windows_privilege import is_admin
-    from .usb_install import run_native,elevate,InstallError
+    from .usb_install import elevate,InstallError
     if not getattr(sys,'frozen',False):raise ValueError('Use the complete frozen LAB01 test package')
-    marker,config=existing();source=Path(sys.executable).resolve().parent
+    marker,config=existing()
     action='Status' if check_only else 'Install'
-    report=(run_native(config,action,source,remote_test=True) if is_admin()
-            else elevate(config,action,source,remote_test=True))
+    report=elevate(config,action,remote_test=True)
     if report['exit_code']:raise InstallError(report)
     return {'result':'CHECK_PASSED' if check_only else 'NATIVE_INSTALLER_COMPLETED',
             'version':__import__('guarddesk').__version__,'device_id':marker['device_id'],

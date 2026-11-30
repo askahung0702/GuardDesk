@@ -17,6 +17,100 @@ from guarddesk.document_io import ReadObserver
 from guarddesk.policy import DEFAULT_POLICY,agent_policy_wire,decode_agent_policy,normalize_policy
 
 
+class DocumentContextRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000
+        self.session = {'active':True, 'locked':False, 'logon':10, 'time':self.now}
+        self.states = self.enterContext(patch.object(context, 'session_states', return_value={1:self.session}))
+        self.launch = self.enterContext(patch.object(context, 'launch'))
+        self.hold = self.enterContext(patch('guarddesk.service_recovery.persist_security_hold'))
+        for name in ('time', 'monotonic'):
+            self.enterContext(patch.object(context.time, name, side_effect=lambda: self.now))
+        self.agent = object()
+        self.context = context.Context(self.agent)
+
+    def poll_at(self, seconds):
+        self.now = 1000 + seconds
+        self.context.poll()
+
+    def test_repeated_child_exits_slow_down_and_delay_is_capped(self):
+        child = self.launch.return_value
+        child.poll.side_effect = OSError('child exited')
+        for attempt, second in enumerate((0, 30, 90, 210, 450, 930, 1530, 2130), start=1):
+            self.poll_at(second)
+            self.assertEqual(self.launch.call_count, attempt)
+            self.assertEqual(child.close.call_count, attempt)
+            self.poll_at(second + 2)
+            self.assertEqual(self.launch.call_count, attempt)
+        self.assertEqual(self.context.status()['fresh_samples'], 0)
+        self.hold.assert_not_called()
+
+    def test_hold_for_both_create_process_denials_survives_policy_and_logon_changes(self):
+        for code in (225, 226):
+            with self.subTest(code=code):
+                self.context = context.Context(self.agent)
+                self.states.return_value = {1:self.session, 2:self.session.copy()}
+                error = OSError()
+                error.winerror = code
+                error.context_stage = 'create_user_process'
+                self.launch.side_effect = error
+                self.launch.reset_mock()
+                self.hold.reset_mock()
+                self.poll_at(0)
+                self.context.close()
+                self.session['logon'] += 1
+                self.poll_at(3600)
+                self.launch.assert_called_once_with(1)
+                self.hold.assert_called_once_with(self.agent, code)
+                self.assertEqual(self.context.status()['launch_blocked_winerror'], code)
+
+    def test_failed_hold_write_preserves_rejection_and_records_diagnostic(self):
+        error = OSError()
+        error.winerror = 225
+        error.context_stage = 'create_user_process'
+        self.launch.side_effect = error
+        self.hold.side_effect = PermissionError()
+        self.poll_at(0)
+        self.poll_at(3600)
+        self.assertEqual(self.launch.call_count, 1)
+        status = self.context.status()
+        self.assertEqual(status['launch_blocked_winerror'], 225)
+        self.assertEqual(status['last_error']['operation'], 'persist_security_hold')
+
+    def test_query_outage_keeps_backoff_and_new_logon_can_retry(self):
+        self.launch.side_effect = PermissionError()
+        self.poll_at(0)
+        self.states.side_effect = OSError()
+        self.poll_at(2)
+        self.states.side_effect = None
+        self.poll_at(4)
+        self.assertEqual(self.launch.call_count, 1)
+        self.session['logon'] += 1
+        self.poll_at(6)
+        self.assertEqual(self.launch.call_count, 2)
+        self.hold.assert_not_called()
+
+    def test_only_sustained_valid_samples_reset_short_lived_helper_backoff(self):
+        child = self.launch.return_value
+        child.poll.side_effect = OSError()
+        self.poll_at(0)
+        def sample():
+            return [{'session':1, 'time':self.now, 'idle_ms':0, 'input_tick':10, 'foreground_pid':1, 'desktop':True}]
+        child.poll.side_effect = sample
+        self.poll_at(30)
+        child.poll.side_effect = OSError()
+        self.poll_at(32)
+        self.poll_at(62)
+        self.assertEqual(self.launch.call_count, 2)
+        child.poll.side_effect = sample
+        for second in range(92, 154, 2):
+            self.poll_at(second)
+        child.poll.side_effect = OSError()
+        self.poll_at(154)
+        self.poll_at(184)
+        self.assertEqual(self.launch.call_count, 4)
+
+
 class InteractionTest(unittest.TestCase):
     def setUp(self):
         self.now=1000

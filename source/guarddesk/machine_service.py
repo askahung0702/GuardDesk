@@ -32,4 +32,5 @@ def worker(config,stop):
             # Even if the marker cannot be persisted, the native host must
             # receive a non-retryable policy code, rather than generic exit1.
             raise SystemExit(1260) from None
+        if getattr(sessions,'memory_failure',False) is True:raise MemoryError from None
         raise

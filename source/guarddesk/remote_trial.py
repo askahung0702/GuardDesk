@@ -226,10 +226,12 @@ def worker(config, stop, *, once=False, restore=False):
                 startup=session_diagnostics(supervisor.snapshot())
                 if startup is not None:health['session_startup']=startup
                 save(agent.config_path.parent/'native-health.json',health)
+                if hasattr(stop,'worker_progress'):stop.worker_progress(0)
                 stop.wait(5)
             if isinstance(getattr(supervisor,'fatal_error',None),dict):
                 if supervisor.fatal_error.get('operation')=='persist_security_hold':
                     raise SystemExit(1260)
+                if getattr(supervisor,'memory_failure',False) is True:raise MemoryError
                 raise RuntimeError('Machine session supervisor failed; preserve startup diagnostic')
         except Exception as exc:
             failed=True

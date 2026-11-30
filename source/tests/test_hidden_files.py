@@ -176,7 +176,15 @@ class HiddenSourceTest(unittest.TestCase):
         source=folder/'move.txt';source.write_text('synthetic')
         monitor=DirectoryMonitor(self.agent,{**self.policy,'file_audit':{**self.policy['file_audit'],'scope':'managed'}})
         try:
-            self.assertEqual(monitor.start()['active'],1);time.sleep(.1)
+            self.assertEqual(monitor.start()['active'],1)
+            # A directory handle can open before the background thread issues its
+            # first notification read. Observe a real file before the one-off move.
+            ready=self.watch/'watch-ready.txt';deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                ready.touch();time.sleep(.1)
+                if any(r['details'].get('path')==str(ready) for r in self.queued()):break
+                ready.unlink()
+            else:self.fail('Directory monitor did not receive a readiness notification')
             hidden.unlink();(folder/'inside.txt').unlink()
             (folder/'new.txt').write_text('synthetic')
             destination=self.watch/'moved.txt';os.replace(source,destination)

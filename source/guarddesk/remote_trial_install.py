@@ -40,11 +40,14 @@ def policy():
 
 def package_notes(archive, setup,*,version=None):
     from . import __version__
+    from .endpoint_package import STANDARD_USER_CHECK
+    user_check = '\r\n'.join(STANDARD_USER_CHECK) + '\r\n'
     version=version or __version__
     archive.writestr('Setup-Endpoint.cmd', setup)
     archive.writestr('Repair-Remote-Test.cmd', (
         '@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\n'
         'title GuardDesk Remote Trial Repair\r\n'
+        + user_check +
         'if not exist "%LOCALAPPDATA%\\GuardDeskPilotClient\\runtime\\agent\\config.json" goto :missing\r\n'
         'echo GuardDesk: preserve the existing trial identity; approve its Windows UAC prompt.\r\n'
         '"%~dp0GuardDesk\\GuardDeskInstaller.exe" usb-install --config "%LOCALAPPDATA%\\GuardDeskPilotClient\\runtime\\agent\\config.json" --action Install\r\n'
@@ -53,13 +56,14 @@ def package_notes(archive, setup,*,version=None):
     archive.writestr('Uninstall-Remote-Test.cmd', (
         '@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\n'
         'title GuardDesk Remote Trial Uninstall\r\n'
+        + user_check +
         '"%~dp0GuardDesk\\GuardDeskInstaller.exe" endpoint-uninstall\r\n'
         'set "result=%errorlevel%"\r\npause\r\nexit /b %result%\r\n').encode('utf-8'))
     archive.writestr('README-Remote-Test.txt', (
         f'GuardDesk {version} 僅遠端協助測試版（內部未簽章；非正式發布）\n'
         '只供 MIS 明確授權的獨立 Windows 10／11 x64 測試端點使用。\n'
         '不要使用 0.4.75 或舊開發快照，不要用於公司群派。\n'
-        '1. 連上 VPN，完整解壓 ZIP 到本機私人資料夾。\n'
+        '1. 由 MIS 佈建同版、公司簽署的 GuardDeskSetup.exe 與安裝信任資料，再連上 VPN，完整解壓 ZIP 到本機私人資料夾。\n'
         '2. 正常雙擊 Setup-Endpoint.cmd；原生安裝另顯示 UAC，核對來源後由你允許。\n'
         '3. 保持桌面解鎖，管理端提出協助後由你在此電腦同意。\n'
         '已安裝本次同一中心的遠端試用版要更新診斷元件時，以原安裝帳號雙擊 Repair-Remote-Test.cmd；'

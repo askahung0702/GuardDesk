@@ -129,7 +129,7 @@ class Worker:
         from .software_msi import inspect,installed_version
         from .native_browser_identity import signed_publisher
         from .update_native import protected_tree
-        from .single_instance import machine_instance
+        from .single_instance import machine_instance,RecoveryInProgress
         old=None
         if self.journal.exists():
             if self.journal.stat().st_size>16384:raise ValueError('MSI journal too large')
@@ -222,6 +222,8 @@ class Worker:
             if record['phase']=='result':raise  # durable result/ACK failure is not a new installation failure
             self.finish(record,'review_required' if record['phase']=='intent' else 'failed','MSI_VALIDATION_FAILED')
         except OSError as exc:
+            if step=='INSTALL_LOCK' and isinstance(exc,RecoveryInProgress):
+                return # The same pre-intent job can resume after the watchdog drain.
             if record['phase']=='result':raise  # retry the original result; never overwrite it after ACK loss
             # Transport failure keeps .part/intent; never guess malicious software.
             if record['phase']=='intent':

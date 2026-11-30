@@ -2,6 +2,10 @@
 from pathlib import Path
 import json
 
+def require_fixture_host():
+    for workspace in Path(__file__).resolve().parents:
+        require_center_test_host(workspace)
+
 def require_center_test_host(workspace):
     path=Path(workspace)/'DEVELOPMENT-HOST-POLICY.json'
     if not path.exists():return

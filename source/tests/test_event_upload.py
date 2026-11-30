@@ -33,6 +33,35 @@ class EventUploadTest(unittest.TestCase):
                         first_write_observed=when, last_write_observed=when)
         return self.agent.queue('file.written', {**evidence, **fields}, occurred=when, event_id=eid)
 
+    def test_low_memory_flush_uses_small_batches_and_keeps_the_remaining_rows(self):
+        for i in range(38):
+            self.agent.queue('agent.audit_gap',{'source':str(i)},'warning',event_id='gap-'+str(i))
+        with patch.object(self.agent._memory_pressure,'active',return_value=True),patch.object(self.agent,'call',self.accept):
+            first=self.agent.flush(max_batches=1,require_empty=False)
+            self.assertEqual(first,{'sent':25,'pending':True})
+            self.assertEqual(self.agent.flush(),{'sent':13,'pending':False})
+        self.assertEqual(len({event['event_id'] for batch in self.batches for event in batch}),38)
+
+    def test_pressure_flush_advances_oldest_even_when_new_priority_events_keep_arriving(self):
+        with self.agent.db() as db:
+            self.agent.queue('test.large',{'value':'x'*70000},event_id='old-large',db=db)
+            for i in range(30):self.agent.queue('file.created',{'n':i},db=db)
+            for i in range(30):self.agent.queue('web.navigation',{'url':'https://example.com/'+str(i)},db=db)
+        with patch.object(self.agent._memory_pressure,'active',return_value=True),patch.object(self.agent,'call',self.accept):
+            for _ in range(2):self.agent.flush(max_batches=1,require_empty=False)
+        self.assertEqual([e['event_id'] for e in self.batches[0]],['old-large'])
+        self.assertEqual([e['kind'] for e in self.batches[1]].count('web.navigation'),6)
+        self.assertEqual([e['kind'] for e in self.batches[1]].count('file.created'),19)
+
+    def test_pressure_waits_for_two_clear_samples(self):
+        from guarddesk.performance import MemoryPressure
+        pressure=MemoryPressure();mib=1024**2
+        with patch('guarddesk.performance.time.monotonic',side_effect=[100,110,130,160]),patch(
+                'guarddesk.performance.memory_headroom',side_effect=[(10*mib,4096*mib,500*mib,4096*mib),
+                (3000*mib,4096*mib,500*mib,4096*mib),(3000*mib,4096*mib,500*mib,4096*mib)]) as sample:
+            self.assertEqual([pressure.active() for _ in range(4)],[True,True,True,False])
+            self.assertEqual(sample.call_count,3)
+
     def test_queue_rejects_unconfirmed_writes_and_preserves_other_audit(self):
         self.assertIsNone(self.write('kernel', process_id=4))
         self.assertIsNone(self.write('missing-image', process=None))

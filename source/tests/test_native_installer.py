@@ -71,6 +71,8 @@ class FakeWindows:
         if create:path.mkdir(exist_ok=True)
         if self.corrupt and path.name=='GuardDeskAgent.exe':path.write_bytes(b'changed during copy');self.corrupt=False
     def tree(self,path):pass
+    def data_tree(self,path):self.tree(path)
+    def verify_programs(self,path):pass
     def public_runtime(self,path):self.events.append(('public_runtime',path))
     def names(self):return {'\\'+name for name in self.tasks}
     def query(self,name):return self.tasks[name]
@@ -96,7 +98,7 @@ class NativeInstallerTest(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         self.program=self.root/'Program';self.data=self.root/'Data'
         self.source=program(self.root/'source');self.user=self.root/'User';self.user.mkdir()
-        self.ca=self.user/'ca.pem';self.ca.write_text('PUBLIC CA FIXTURE ONLY')
+        self.ca=self.user/'GuardDesk-CA.pem';self.ca.write_text('PUBLIC CA FIXTURE ONLY')
         self.settings={'server':'https://fixture.invalid','token':'PRIVATE-FIXTURE','device_id':'a'*24,'watch':str(self.user/'Documents'),'ca':str(self.ca),'update_key':base64.b64encode(b'x'*32).decode()}
         self.config=self.user/'config.json';self.config.write_text(json.dumps(self.settings))
         self.ops=FakeWindows()
@@ -109,6 +111,10 @@ class NativeInstallerTest(unittest.TestCase):
         from guarddesk.update_windows import rename_protected
         self.patches=[patch.object(ni,'folder',side_effect=lambda id:self.program if id==38 else self.data),patch('guarddesk.windows_privilege.is_admin',return_value=True),patch('guarddesk.update_windows.rename_protected',side_effect=rename_fixture)]
         for p in self.patches:p.start();self.addCleanup(p.stop)
+        trust = patch('guarddesk.installer_trust.require_staged_runtime')
+        trust.start();self.addCleanup(trust.stop)
+        authority = patch('guarddesk.installer_trust.require_enrollment_authority')
+        authority.start();self.addCleanup(authority.stop)
         self.protected=self.data/'USBControl'/('a'*24)/'config.json'
     def run_install(self,action='Install'):return ni.install(self.config,action,self.source,self.ops)
     def old_install(self):
@@ -139,6 +145,61 @@ class NativeInstallerTest(unittest.TestCase):
         browser={'extension_id':extension_id(),'chrome_update_url':self.settings['server']+'/browser-extension/updates.xml','edge_update_url':self.settings['server']+'/browser-extension/updates.xml'}
         self.settings.update(browser_deployment=browser,browser_deployment_authorization=browser_deployment.authorize(browser,anchor),browser_trust=browser_trust.authorize(self.settings['server'],self.ca.read_bytes(),anchor))
         self.config.write_text(json.dumps(self.settings))
+
+    def test_retry_checks_private_data_and_preserves_identity_with_standard_programdata_acl(self):
+        from guarddesk import source_permissions as acl
+        self.ops.fail_health=True
+        with self.assertRaises(ni.NativeInstallFailure):self.run_install()
+        self.ops.fail_health=False
+        before=json.loads(self.protected.read_text())
+        queue=self.protected.parent/'offline-queue'
+        queue.write_bytes(b'pending')
+        common_data=self.data.parent
+        def descriptor(path):
+            entries=[(0,2,0x116,'S-1-5-32-545')] if path==common_data else []
+            return acl.SYSTEM,entries
+        self.ops.data_tree=ni.Windows().data_tree
+        with patch.object(acl.WindowsSecurity,'descriptor',side_effect=descriptor) as read, patch.object(ni,'protected_tree') as tree:
+            self.assertEqual(self.run_install()['status'],'installer_completed')
+        for directory in (common_data,*common_data.parents):
+            self.assertIn((directory,),[call.args for call in read.call_args_list])
+        tree.assert_any_call(self.data,recursive=False)
+        tree.assert_any_call(self.protected.parent.parent,recursive=False)
+        tree.assert_any_call(self.protected.parent)
+        after=json.loads(self.protected.read_text())
+        self.assertEqual((after['device_id'],after['token']),(before['device_id'],before['token']))
+        self.assertEqual(queue.read_bytes(),b'pending')
+
+    def test_retry_refuses_untrusted_parent_before_changing_existing_install(self):
+        from guarddesk import source_permissions as acl
+        self.old_install()
+        original=self.protected.read_bytes()
+        self.ops.data_tree=ni.Windows().data_tree
+        common_data=self.data.parent
+        users='S-1-5-32-545'
+        for path,owner,mask in (
+                (common_data,acl.SYSTEM,0x116|0x40), (common_data,acl.SYSTEM,0x10000),
+                (common_data,acl.SYSTEM,0x40000), (common_data,acl.SYSTEM,0x80000),
+                (common_data,acl.SYSTEM,0x40000000), (common_data,users,0),
+                (common_data.parent,acl.SYSTEM,0x116)):
+            def descriptor(entry):
+                return (owner,[(0,0,mask,users)]) if entry==path else (acl.SYSTEM,[])
+            with self.subTest(path=path,owner=owner,mask=mask), patch.object(acl.WindowsSecurity,'descriptor',side_effect=descriptor):
+                with self.assertRaises(OSError):self.run_install()
+            self.assertEqual(self.protected.read_bytes(),original)
+            self.assertEqual(self.ops.events,[])
+
+    def test_retry_refuses_writable_product_directories_and_unrelated_paths(self):
+        from guarddesk import source_permissions as acl
+        self.old_install()
+        self.ops.data_tree=ni.Windows().data_tree
+        for rejected in (self.data,self.protected.parent.parent,self.protected.parent):
+            def check(path,recursive=True):
+                if path==rejected:raise PermissionError('untrusted private tree')
+            with self.subTest(path=rejected), patch.object(acl.WindowsSecurity,'descriptor',return_value=(acl.SYSTEM,[])), patch.object(ni,'protected_tree',side_effect=check):
+                with self.assertRaisesRegex(PermissionError,'untrusted private tree'):self.run_install()
+            self.assertEqual(self.ops.events,[])
+        with self.assertRaises(ValueError):self.ops.data_tree(self.program/'USBControl'/('a'*24))
 
     def test_browser_trust_same_elevated_transaction_precedes_native_start_and_policy(self):
         self.browser_trust_fixture();self.run_install()
@@ -298,6 +359,22 @@ class NativeInstallerTest(unittest.TestCase):
         with patch('guarddesk.windows_privilege.is_admin',return_value=False):
             with self.assertRaises(PermissionError):self.run_install()
         self.assertFalse(self.program.exists());self.assertEqual(self.ops.events,[])
+
+    def test_untrusted_old_runtime_never_invoked_or_stopped(self):
+        self.old_install()
+        with patch.object(self.ops,'verify_programs',side_effect=PermissionError('old publisher')):
+            for action in ('Install','Uninstall'):
+                with self.assertRaisesRegex(PermissionError,'old publisher'):self.run_install(action)
+        self.assertEqual(self.ops.events,[])
+        self.assertTrue(self.protected.exists())
+
+    def test_untrusted_updater_stage_cannot_register_or_launch_either_role(self):
+        def verify(path):
+            if path.name.startswith('Updater.install-stage-'):raise PermissionError('updater publisher')
+        with patch.object(self.ops,'verify_programs',side_effect=verify):
+            with self.assertRaisesRegex(ni.NativeInstallFailure,'updater publisher'):self.run_install()
+        self.assertFalse(self.ops.tasks)
+        self.assertFalse(any(item[0] in ('invoke','stop','register','start') for item in self.ops.events))
     def test_changed_source_missing_file_and_invalid_manifest_fail_before_os_changes(self):
         (self.source/'GuardDesk.exe').write_bytes(b'tampered')
         with self.assertRaises(ValueError):self.run_install()

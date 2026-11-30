@@ -156,7 +156,9 @@ def native_step(worker):
         return 'pending' if marker else 'normal'
     if job and job.get('mode')=='remove_files_v1':
         from .remote_removal import prepare
+        from .single_instance import RecoveryInProgress
         try:prepare(worker,job)
+        except RecoveryInProgress:return 'pending'
         except (OSError,ConnectionError,ValueError) as exc:
             from .process_audit import ProcessAuditConflict
             body={'job_id':job['id'],'winerror':getattr(exc,'winerror',None)}

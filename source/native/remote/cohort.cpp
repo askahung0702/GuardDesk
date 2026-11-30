@@ -38,6 +38,8 @@ void inspect_directory(const std::filesystem::path& path,bool os_parent){
     try{protection(file,os_parent);}catch(...){CloseHandle(file);throw;}CloseHandle(file);
 }
 }
+void check_program_directory(const std::wstring& path,bool os_parent){inspect_directory(path,os_parent);}
+void check_program_file(HANDLE file){protection(file,false);}
 CohortPaths installed_cohort(){
     PWSTR path=nullptr;require(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&path)),"cohort_program_files");
     std::wstring root=std::wstring(path)+L"\\GuardDeskPilot\\USBControl";CoTaskMemFree(path);

@@ -20,11 +20,11 @@ class ProcessAuditTest(unittest.TestCase):
             with patch('guarddesk.process_audit.read_flags',side_effect=[baseline,managed]) as read,patch('guarddesk.process_audit.auditpol') as command:
                 result=configure(directory,True)
                 self.assertTrue(result['process_audit_enabled']);self.assertEqual(read.call_count,2)
-                command.assert_called_once_with('/set','/subcategory:'+IDS[0],'/success:enable','/failure:enable')
+                command.assert_called_once_with('/set','/subcategory:'+IDS[0],'/success:enable')
             self.assertEqual(json.loads((directory/'process-audit-original.json').read_text()),baseline)
             with patch('guarddesk.process_audit.read_flags',side_effect=[managed,baseline]),patch('guarddesk.process_audit.auditpol') as command:
                 configure(directory,False)
-                command.assert_called_once_with('/set','/subcategory:'+IDS[0],'/success:disable','/failure:enable')
+                command.assert_called_once_with('/set','/subcategory:'+IDS[0],'/success:disable')
             self.assertFalse((directory/'process-audit-original.json').exists())
 
     def test_external_policy_change_and_bad_readback_preserve_backup(self):
@@ -36,6 +36,23 @@ class ProcessAuditTest(unittest.TestCase):
             with patch('guarddesk.process_audit.read_flags',side_effect=[saved,saved]),patch('guarddesk.process_audit.auditpol'):
                 with self.assertRaisesRegex(OSError,'readback mismatch'):configure(directory,True)
             self.assertTrue(backup.exists())
+
+    def test_concurrent_failure_audit_enable_is_preserved_and_reported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            flags = dict.fromkeys(IDS, 0)
+
+            def set_success(action, category, setting):
+                self.assertEqual((action, setting), ('/set', '/success:enable'))
+                key = category.removeprefix('/subcategory:')
+                flags[key] |= 2  # Simulate a company policy change just before the write.
+                flags[key] |= 1
+
+            with patch('guarddesk.process_audit.read_flags', side_effect=lambda _: flags.copy()), patch('guarddesk.process_audit.auditpol', side_effect=set_success):
+                with self.assertRaisesRegex(OSError, 'readback mismatch'):
+                    configure(directory, True)
+                self.assertEqual(flags, dict.fromkeys(IDS, 3))
+                self.assertTrue((directory/'process-audit-original.json').exists())
 
     def test_existing_success_policy_is_verified_without_rewriting(self):
         with tempfile.TemporaryDirectory() as temp:

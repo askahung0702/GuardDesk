@@ -42,10 +42,11 @@ class OwnedAdapter(update_native.NativeAdapter):
 @unittest.skipUnless(os.name=='nt','Actual Windows ACL and directory rename fixtures')
 class CohortRolloutTest(unittest.TestCase):
     def setUp(self):
-        workspace=Path(__file__).resolve().parents[3];runtime=workspace/'runtime'
-        self.temp=tempfile.TemporaryDirectory(prefix='remote-cohort-owned-',dir=runtime)
+        fixture_parent=Path(tempfile.gettempdir()).resolve()
+        self.temp=tempfile.TemporaryDirectory(prefix='remote-cohort-owned-',dir=fixture_parent)
         self.root=Path(self.temp.name).resolve()
-        if not self.root.is_relative_to(runtime.resolve()):raise RuntimeError('Owned cleanup scope escaped workspace')
+        if self.root.parent!=fixture_parent or not self.root.name.startswith('remote-cohort-owned-'):
+            raise RuntimeError('Owned fixture escaped its temporary directory')
         self.addCleanup(self.temp.cleanup)
         self.program=secure_directory(self.root/'owned-program')
         state=secure_directory(self.root/'owned-state');config=state/'config.json'
@@ -67,6 +68,10 @@ class CohortRolloutTest(unittest.TestCase):
             if not Path(path).resolve().is_relative_to(self.root):raise AssertionError('ACL fixture escaped owned root')
             return actual_guard(path,allow_current_user=True,recursive=recursive)
         guard=patch.object(update_native,'protected_tree',side_effect=owned_guard);guard.start();self.addCleanup(guard.stop)
+        # These non-executable fixture bytes exercise the archive/NTFS boundary.
+        # Only the separately tested Windows publisher boundary is substituted.
+        publisher=patch('guarddesk.installer_trust.verify_programs')
+        publisher.start();self.addCleanup(publisher.stop)
         download=patch('guarddesk.update_client.download',side_effect=lambda agent,job,manifest,target:shutil.copyfile(self.archive,target))
         download.start();self.addCleanup(download.stop)
     def contents(self,version):

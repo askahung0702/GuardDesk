@@ -58,6 +58,29 @@ class IdleUpdaterMSITest(TestCase):
         self.assertEqual(result['state'],'failed');self.assertIn('INSTALL_LOCK',result['error'])
         launch.assert_not_called()
 
+    def test_msi_waits_for_watchdog_then_authorizes_same_job_once(self):
+        import ctypes,hashlib
+        from ctypes import wintypes as w
+        launch=self.prepare()
+        api=ctypes.WinDLL('kernel32',use_last_error=True)
+        api.CreateMutexW.argtypes=[w.LPVOID,w.BOOL,w.LPCWSTR];api.CreateMutexW.restype=w.HANDLE
+        api.ReleaseMutex.argtypes=[w.HANDLE];api.CloseHandle.argtypes=[w.HANDLE]
+        name='Global\\GuardDesk-native-installer-machine-'+hashlib.sha256(self.did.encode()).hexdigest()[:24]
+        ready=threading.Event();release=threading.Event()
+        def drain():
+            handle=api.CreateMutexW(None,True,name)
+            if handle:
+                try:ready.set();release.wait(5)
+                finally:api.ReleaseMutex(handle);api.CloseHandle(handle)
+        thread=threading.Thread(target=drain);thread.start()
+        try:
+            self.assertTrue(ready.wait(2))
+            with patch('guarddesk.single_instance.time.sleep',side_effect=lambda _: (release.set(),thread.join(2))):
+                self.worker.cycle()
+        finally:release.set();thread.join(2)
+        launch.assert_called_once()
+        self.assertEqual(json.loads(self.worker.journal.read_text(encoding='utf-8'))['result']['state'],'succeeded')
+
     def test_old_broker_defers_before_intent_then_resumes_same_job_once(self):
         launch=self.prepare()
         with patch.object(msi,'installed_version',side_effect=[None,None,'1.2.3']):

@@ -58,6 +58,31 @@ class BrowserHistoryTest(unittest.TestCase):
         with self.agent.db() as db:
             return [json.loads(r[0]) for r in db.execute("SELECT payload FROM outbox WHERE json_extract(payload,'$.kind')='web.navigation'")]
 
+    def test_memory_pressure_retries_uncommitted_visits_once_in_same_thread(self):
+        self.collector.poll()
+        visit(self.history, 1)
+        visit(self.history, 2)
+        original_queue = self.agent.queue
+        waits = []
+
+        def queue(*args, **kwargs):
+            original_queue(*args, **kwargs)
+            if not waits and args[1]['visit_id'] == 2:
+                raise MemoryError()
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 1:
+                self.assertEqual(self.agent.feature_status['browser_history']['reason'], 'memory_pressure')
+                self.assertEqual(self.events(), [])
+            else:
+                self.collector.stop.set()
+
+        with patch.object(self.agent, 'queue', side_effect=queue), patch.object(self.collector.stop, 'wait', side_effect=wait):
+            self.collector.run()
+        self.assertEqual(waits, [30, 10])
+        self.assertEqual(sorted(event['details']['visit_id'] for event in self.events()), [1, 2])
+
     @patch('time.time', return_value=1_750_000_000)
     def test_domain_mode_drops_sensitive_fields_before_persistence_and_retry(self, clock):
         self.policy(True, 'domain')

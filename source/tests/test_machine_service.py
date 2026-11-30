@@ -69,7 +69,7 @@ class FullServiceBoundaryTest(unittest.TestCase):
         adapter.agent=SimpleNamespace(config_path=Path('C:/owned/Data')/('a'*24)/'config.json')
         adapter.name='GuardDesk-USBControl-'+'a'*24
         service=Mock(spec=rs.Service)
-        with patch.object(ms,'ENABLED',True),patch.object(rs,'Service',return_value=service),patch.object(ni.Windows,'names',return_value=set()),patch.object(update,'protected_tree'),patch.object(update,'task_command') as task:
+        with patch.object(ms,'ENABLED',True),patch.object(rs,'Service',return_value=service),patch.object(ni.Windows,'names',return_value=set()),patch.object(update,'verify_update_programs'),patch.object(update,'task_command') as task:
             expected=rs.description(adapter.native/'GuardDesk.exe',adapter.agent.config_path)
             service.query.return_value=expected;adapter.start({},False)
             service.action.assert_called_once_with(expected,'start');task.assert_not_called()
@@ -87,6 +87,7 @@ class FullServiceBoundaryTest(unittest.TestCase):
             with self.assertRaises(PermissionError):ms.worker(Path('absent'),Mock())
     def test_only_standard_profile_enters_full_control_worker(self):
         stop=Mock();worker=Mock()
+        worker.machine_sessions.fatal_error = None
         with patch.object(ms,'ENABLED',True),patch.object(remote_trial,'ENABLED',False),patch.object(ni,'read_json',return_value={'install_profile':'standard'}),patch('guarddesk.native_usb.UsbWorker',return_value=worker) as factory,patch('guarddesk.machine_agent.eligible',return_value=True):
             ms.worker(Path('owned'),stop);worker.run.assert_called_once_with(stop,extended=True)
         with patch.object(ms,'ENABLED',True),patch.object(remote_trial,'ENABLED',False),patch.object(ni,'read_json',return_value={'install_profile':remote_trial.PROFILE}),patch('guarddesk.native_usb.UsbWorker') as factory:

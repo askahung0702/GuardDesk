@@ -103,14 +103,32 @@ def process_image(pid):
     finally:api.CloseHandle(handle)
 
 
+def broker_program(agent,check_only=False):
+    did=agent.config['device_id']
+    if not re.fullmatch('[0-9a-f]{24}',did):raise ValueError('端點識別碼不正確')
+    program=folder(0x26)
+    expected=packages.plain(folder(0x23)/'USBControl'/did/'config.json')
+    if agent.config_path!=expected.resolve():raise OSError('受保護設定路徑不正確')
+    if not check_only and (not getattr(sys,'frozen',False) or Path(sys.executable).resolve()!=program/'Updater/GuardDesk.exe'):
+        raise OSError('只允許受保護安裝的更新元件執行')
+    return program
+
+
+def verify_update_programs(root):
+    from .installer_trust import verify_programs
+    protected_tree(root)
+    verify_programs(root)
+
+
+def probe_verified_programs(root):
+    verify_update_programs(root)
+    return probe(root)
+
+
 class NativeAdapter:
     def __init__(self,agent,check_only=False):
         self.agent=agent;did=agent.config['device_id']
-        if not re.fullmatch('[0-9a-f]{24}',did):raise ValueError('端點識別碼不正確')
-        self.program=folder(0x26);self.native=self.program/'USBControl';self.updater=self.program/'Updater'
-        expected=folder(0x23)/'USBControl'/did/'config.json'
-        if agent.config_path!=expected.resolve():raise OSError('受保護設定路徑不正確')
-        if not check_only and (Path(sys.executable).resolve()!=self.updater/'GuardDesk.exe' or not getattr(sys,'frozen',False)):raise OSError('只允許受保護安裝的更新元件執行')
+        self.program=broker_program(agent,check_only);self.native=self.program/'USBControl';self.updater=self.program/'Updater'
         protected_tree(self.updater);protected_tree(agent.config_path.parent)
         if self.native.exists():protected_tree(self.native)
         packages.key_id(agent.config.get('update_key',''))
@@ -133,13 +151,15 @@ class NativeAdapter:
         from .decommission import validate_task
         validate_task(task_xml(self.name),self.native/'GuardDesk.exe',self.agent.config_path)
     def current(self):
-        if self._version is None:self._version=probe(self.native)
+        if self._version is None:self._version=self.probe(self.native)
         return self._version
-    def probe(self,path):return probe(path)
+    def probe(self,path):return probe_verified_programs(path)
     def stage(self,job):return packages.plain(self.program/('USBControl.stage-'+job['id']))
     def validate_stage(self,path):
         from .remote_components import validate_layout
         protected_tree(path);validate_layout(path)
+        # The installed copy must also be eligible for rollback before stopping it.
+        verify_update_programs(self.native)
     def budget(self,incoming):
         from .update_client import storage_budget
         storage_budget([self.program,self.agent.config_path.parent/'updates'],incoming)
@@ -170,14 +190,14 @@ class NativeAdapter:
             for wait in waits:wait(deadline)
     def switch(self,state,write):
         from .update_windows import rename_protected
-        protected_tree(self.native);protected_tree(Path(state['stage']))
+        protected_tree(self.native);verify_update_programs(Path(state['stage']))
         backup=packages.plain(self.program/('USBControl.rollback-'+state['job']['id']))
         if backup.exists():raise OSError('回復目錄已存在，保留現況')
         state['backup']=str(backup);state['phase']='switching';write(state)
         rename_protected(self.native,backup);state['phase']='old_moved';write(state)
         rename_protected(Path(state['stage']),self.native)
     def start(self,state,rollback):
-        protected_tree(self.native);self._validate_task()
+        verify_update_programs(self.native);self._validate_task()
         if getattr(self,'service',None):self.service.action(self.service_expected,'start')
         else:task_command(self.name,'/Run')
     def health(self,version,started,timeout):
@@ -205,7 +225,8 @@ class NativeAdapter:
             raise PermissionError('Recovery hold requires MIS review; preserve current programs and rollback evidence')
         backup=packages.plain(self.program/('USBControl.rollback-'+state['job']['id']))
         if backup.exists():
-            self.stop();protected_tree(backup)
+            verify_update_programs(backup)
+            self.stop()
             if self.native.exists():
                 failed=packages.plain(self.program/('USBControl.failed-'+state['job']['id']))
                 if failed.exists():raise OSError('失敗程式保留目錄衝突，請 MIS 處理')
@@ -257,13 +278,19 @@ def run(config,stop):
     if os.name!='nt' or not is_admin():raise PermissionError('更新服務只允許受保護的 SYSTEM／管理員工作')
     agent=Agent(config)
     with broker_scope(agent):
+        from .machine_service import enabled
+        from .update_defender import BrokerDefenderReport
         from .update_notify import Waiter
         adapter=None;transaction=None;waiter=Waiter('native')
+        defender=BrokerDefenderReport(agent) if enabled() else None
         while not stop.is_set():
             phase='initialization_failed'
             try:
                 from .decommission import saved
                 if saved(agent):return
+                # A quarantined main image can prevent both adapter setup and
+                # the native version probe. Its diagnostic uses neither.
+                if defender is not None:defender.report_if_due()
                 if adapter is None:
                     candidate=NativeAdapter(agent)
                     transaction=Transaction(agent,'native',candidate,coordination=installation_scope);adapter=candidate

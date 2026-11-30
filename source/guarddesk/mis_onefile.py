@@ -1,8 +1,7 @@
 """Standalone MIS executable plus bounded, public-only connection trailer.
 
-Dynamic public configuration changes the EXE hash. Current artifacts are
-unsigned trials; configured executables must be signed after configuration
-before any future signed release. The digest below is a corruption check.
+Unsigned builds can append public configuration. Signed builds serve the
+immutable template. The trailer digest is a corruption check.
 """
 import hashlib
 import json
@@ -17,6 +16,7 @@ from pathlib import Path
 MAGIC=b'\nGuardDesk-MIS-Public-v1\0'
 MAX_PAYLOAD=100000
 MAX_EXE=64*1024*1024
+FIXED_SIGNED_TEMPLATE = False
 
 
 def native_media_root():
@@ -71,7 +71,9 @@ def executable(root,application):
     if template not in entries:raise ValueError('缺少單一 EXE 模板，請更新完整 Server 程式')
     if not 1<=template.stat().st_size<=MAX_EXE:raise ValueError('MIS EXE 模板大小超過上限')
     blob=template.read_bytes()
-    if root is None:return blob
+    # Signed builds use the workstation's agent settings or the viewer's manual
+    # HTTPS/CA fields. The authenticated configured ZIP remains available.
+    if root is None or FIXED_SIGNED_TEMPLATE:return blob
     descriptor,ca=public_connection(Path(root)/'Endpoint-Connection.zip')
     return append_connection(blob,json.loads(descriptor)['server'],ca)
 

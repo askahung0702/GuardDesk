@@ -207,6 +207,34 @@ class MachineAgentTest(MachineFixture):
 
 
 class SupervisorTest(MachineFixture):
+    def test_channel_repair_reuses_router_and_escalates_repeated_failure(self):
+        from guarddesk.machine_agent import MachineChannelUnavailable
+        supervisor,platform=self.supervisor()
+        old=Mock();new=Mock()
+        old.check_health.side_effect=MachineChannelUnavailable()
+        new.check_health.side_effect=MachineChannelUnavailable()
+        supervisor.listener=old;platform.listen=Mock(return_value=new)
+        self.tick(supervisor)
+        old.close.assert_called_once()
+        platform.listen.assert_called_once_with(supervisor.router)
+        with self.assertRaises(MachineChannelUnavailable):self.tick(supervisor)
+        new.close.assert_not_called()
+
+    def test_channel_failure_reaches_parent_even_if_diagnostic_write_runs_out_of_memory(self):
+        from guarddesk.machine_agent_windows import MachineChannelUnavailable
+        supervisor,platform=self.supervisor()
+        listener=Mock()
+        listener.check_health.side_effect=MachineChannelUnavailable()
+        supervisor.channel_retry_after=float('inf')
+        platform.listen=Mock(return_value=listener)
+        with patch('guarddesk.update_client.save',side_effect=MemoryError):
+            supervisor.start()
+            supervisor.thread.join(5)
+        self.assertTrue(supervisor.stop.is_set())
+        self.assertEqual(supervisor.fatal_error['type'],'MachineChannelUnavailable')
+        listener.close.assert_called_once()
+        platform.launch.assert_not_called()
+
     def test_unexpected_thread_failure_closes_ipc_and_stops_parent_with_diagnostic(self):
         supervisor,platform=self.supervisor()
         listener=Mock();platform.listen=Mock(return_value=listener)

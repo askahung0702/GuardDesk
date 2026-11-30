@@ -17,6 +17,47 @@ inline void check(bool okay){if(!okay)throw std::runtime_error("recovery_store_u
 class Store {
     std::vector<HANDLE> parents_;
     HANDLE state_=INVALID_HANDLE_VALUE;
+    HANDLE schedule_=INVALID_HANDLE_VALUE;
+    struct ScheduleSlot {
+        std::uint32_t magic=0x324A4447, base_checksum=0;
+        std::uint64_t sequence=0;
+        Schedule plan{};
+        std::uint32_t hash=0, reserved=0;
+    };
+    static std::uint32_t schedule_hash(const ScheduleSlot& slot){
+        auto bytes=reinterpret_cast<const BYTE*>(&slot);
+        std::uint32_t hash=2166136261u;
+        for(std::size_t i=0;i<offsetof(ScheduleSlot,hash);++i)hash=(hash^bytes[i])*16777619u;
+        return hash;
+    }
+    void write_schedule(){
+        ScheduleSlot slot;slot.sequence=record.sequence;slot.base_checksum=record.checksum;
+        slot.plan=record.schedule;slot.hash=schedule_hash(slot);
+        LARGE_INTEGER offset{};offset.QuadPart=((slot.sequence-1)%2)*sizeof(slot);
+        DWORD written=0;
+        check(SetFilePointerEx(schedule_,offset,nullptr,FILE_BEGIN) &&
+            WriteFile(schedule_,&slot,sizeof(slot),&written,nullptr) && written==sizeof(slot) && FlushFileBuffers(schedule_));
+    }
+    void load_schedule(){
+        // v1 had no companion. Older hosts can still read and write the primary.
+        // A missing/stale sidecar can only change pacing, never clear a hold.
+        record.schedule={};record.schedule.stage=record.attempts;
+        if(record.phase==waiting && record.attempts)record.schedule.delay_ms=delays[record.attempts-1];
+        if(schedule_==INVALID_HANDLE_VALUE)return;
+        LARGE_INTEGER size{};check(GetFileSizeEx(schedule_,&size) && size.QuadPart<=2*sizeof(ScheduleSlot));
+        LARGE_INTEGER offset{};offset.QuadPart=((record.sequence-1)%2)*sizeof(ScheduleSlot);
+        if(size.QuadPart<offset.QuadPart+static_cast<LONGLONG>(sizeof(ScheduleSlot)))return;
+        ScheduleSlot slot;DWORD got=0;
+        check(SetFilePointerEx(schedule_,offset,nullptr,FILE_BEGIN) && ReadFile(schedule_,&slot,sizeof(slot),&got,nullptr) && got==sizeof(slot));
+        if(slot.sequence!=record.sequence || slot.base_checksum!=record.checksum)return;
+        // An advisory-only update may have torn in place. The trusted v1
+        // journal still carries the authoritative phase and all safety holds.
+        if(slot.hash!=schedule_hash(slot))return;
+        check(slot.magic==0x324A4447 && slot.plan.stage<delays.size() &&
+            slot.plan.last_watchdog<=WatchdogAction::service_stop && slot.plan.replacement_started<=1 &&
+            slot.plan.delay_ms<=delays.back()+delays.back()/20 && slot.plan.pressure_used_ms<=3600000 && slot.plan.pressure_ms<=3600000-slot.plan.pressure_used_ms && slot.plan.stalled_lanes<=3 && slot.plan.last_stalled_lanes<=3);
+        record.schedule=slot.plan;
+    }
     std::filesystem::path root_;
     std::array<char,24> device_{};
     bool owned_=false,read_only_=false;
@@ -86,6 +127,9 @@ class Store {
         state_=open(root/L"service-recovery.bin",GENERIC_READ|(read_only_?0:GENERIC_WRITE),read_only_?OPEN_EXISTING:OPEN_ALWAYS);
         check(state_!=INVALID_HANDLE_VALUE);const bool created=!read_only_ && GetLastError()!=ERROR_ALREADY_EXISTS;
         protect(state_,false,false);
+        schedule_=open(root/L"service-recovery-schedule.bin",GENERIC_READ|(read_only_?0:GENERIC_WRITE),read_only_?OPEN_EXISTING:OPEN_ALWAYS);
+        if(schedule_==INVALID_HANDLE_VALUE)check(read_only_ && GetLastError()==ERROR_FILE_NOT_FOUND);
+        else protect(schedule_,false,false);
         if(created){record.device=device_;record.window_start=record.updated=now();save();}
         else reload();
     }
@@ -101,25 +145,32 @@ public:
 #endif
     Store(const Store&)=delete;Store& operator=(const Store&)=delete;
     ~Store(){close();}
-    void close(){if(state_!=INVALID_HANDLE_VALUE){CloseHandle(state_);state_=INVALID_HANDLE_VALUE;}
+    void close(){if(schedule_!=INVALID_HANDLE_VALUE){CloseHandle(schedule_);schedule_=INVALID_HANDLE_VALUE;}
+        if(state_!=INVALID_HANDLE_VALUE){CloseHandle(state_);state_=INVALID_HANDLE_VALUE;}
         for(auto h:parents_)CloseHandle(h);parents_.clear();}
-    void reload(){LARGE_INTEGER size{};check(GetFileSizeEx(state_,&size) && size.QuadPart>=sizeof(Record) && size.QuadPart<=2*sizeof(Record));
+    void reload(){LARGE_INTEGER size{};check(GetFileSizeEx(state_,&size) && size.QuadPart>=sizeof(LegacyRecord) && size.QuadPart<=2*sizeof(LegacyRecord));
         bool found=false;
         for(unsigned slot=0;slot<2;++slot){
-            if(size.QuadPart<static_cast<LONGLONG>((slot+1)*sizeof(Record)))continue;
-            LARGE_INTEGER start{};start.QuadPart=static_cast<LONGLONG>(slot*sizeof(Record));
-            check(SetFilePointerEx(state_,start,nullptr,FILE_BEGIN)!=FALSE);DWORD got=0;Record candidate;
+            if(size.QuadPart<static_cast<LONGLONG>((slot+1)*sizeof(LegacyRecord)))continue;
+            LARGE_INTEGER start{};start.QuadPart=static_cast<LONGLONG>(slot*sizeof(LegacyRecord));
+            check(SetFilePointerEx(state_,start,nullptr,FILE_BEGIN)!=FALSE);DWORD got=0;LegacyRecord candidate;
             check(ReadFile(state_,&candidate,sizeof(candidate),&got,nullptr) && got==sizeof(candidate));
             try{validate(candidate,device_);}catch(const std::exception&){continue;}
-            if(!found || candidate.sequence>record.sequence){record=candidate;found=true;}
+            if(!found || candidate.sequence>record.sequence){static_cast<LegacyRecord&>(record)=candidate;found=true;}
         }
-        check(found);
+        check(found);load_schedule();
+    }
+    void save_observation(){
+        check(!read_only_);
+        // Keep a full disk during diagnostic sampling from taking down a healthy worker.
+        try{write_schedule();}catch(const std::runtime_error&){}
     }
     void save(){check(!read_only_ && record.sequence<UINT64_MAX);++record.sequence;record.checksum=checksum(record);validate(record,device_);
+        write_schedule();
         // Alternate slots: a torn write cannot destroy the last valid state.
-        LARGE_INTEGER start{};start.QuadPart=static_cast<LONGLONG>(((record.sequence-1)%2)*sizeof(Record));
+        LARGE_INTEGER start{};start.QuadPart=static_cast<LONGLONG>(((record.sequence-1)%2)*sizeof(LegacyRecord));
         check(SetFilePointerEx(state_,start,nullptr,FILE_BEGIN)!=FALSE);DWORD written=0;
-        check(WriteFile(state_,&record,sizeof(record),&written,nullptr) && written==sizeof(record));
+        check(WriteFile(state_,static_cast<const LegacyRecord*>(&record),sizeof(LegacyRecord),&written,nullptr) && written==sizeof(LegacyRecord));
         check(FlushFileBuffers(state_)!=FALSE);}
     bool read_marker(std::array<unsigned char,32>& raw,bool remove=false,const std::array<unsigned char,32>* expected=nullptr){
         check(!remove || !read_only_);
@@ -139,8 +190,37 @@ public:
         if(!read_only_){std::uint32_t error=0;std::memcpy(&error,raw.data()+4,4);hold(record,security,error,now());save();}
         return true;
     }
+    // A separate zero-byte opt-in lets MIS switch a running service without
+    // taking the recovery journal's single writer or modifying its holds.
+    enum class WatchdogMode {observe,recover,unavailable};
+    WatchdogMode watchdog_mode(){
+        HANDLE h=open(root_/L"service-watchdog-recover.bin",FILE_READ_ATTRIBUTES,OPEN_EXISTING);
+        if(h==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_FILE_NOT_FOUND?WatchdogMode::observe:WatchdogMode::unavailable;
+        bool valid=false;
+        try{
+            protect(h,false,false);
+            LARGE_INTEGER size{};valid=GetFileSizeEx(h,&size) && size.QuadPart==0;
+        }catch(const std::exception&){valid=false;}
+        CloseHandle(h);return valid?WatchdogMode::recover:WatchdogMode::unavailable;
+    }
+    void set_watchdog_mode(bool enable){
+        const auto path=root_/L"service-watchdog-recover.bin";
+        // The directory and all parents are pinned. Validate the exact opened
+        // object before accepting an existing opt-in or marking it for deletion.
+        HANDLE h=open(path,FILE_READ_ATTRIBUTES|(enable?0:DELETE),enable?OPEN_ALWAYS:OPEN_EXISTING);
+        if(h==INVALID_HANDLE_VALUE){
+            if(!enable && GetLastError()==ERROR_FILE_NOT_FOUND)return;
+            throw std::runtime_error("watchdog_mode_unavailable");
+        }
+        try{
+            protect(h,false,false);
+            if(enable){LARGE_INTEGER size{};check(GetFileSizeEx(h,&size) && size.QuadPart==0);}
+            else{FILE_DISPOSITION_INFO remove{TRUE};check(SetFileInformationByHandle(h,FileDispositionInfo,&remove,sizeof(remove))!=FALSE);}
+        }catch(...){CloseHandle(h);throw;}
+        CloseHandle(h);
+    }
     void require_review(bool security_reviewed){
-        check(!read_only_);if(now()<record.updated)throw std::runtime_error("clock_review_required");
+        check(!read_only_);
         // A host interruption after the OS fence but before its reason was
         // persisted is unknown, so ordinary fault review cannot clear it.
         const bool unknown=record.hold==none && (record.phase==active || record.phase==waiting || !record.first_error);
@@ -158,7 +238,7 @@ public:
         if(archives>=16)throw std::runtime_error("review_archive_limit"); // MIS must archive evidence first.
         struct ReviewRecord {
             std::uint32_t magic=0x31565247,version=1,security_reviewed=0,marker_present=0;
-            std::uint64_t reviewed_at=0;Record before;std::array<unsigned char,32> marker{};
+            std::uint64_t reviewed_at=0;LegacyRecord before;std::array<unsigned char,32> marker{};
             std::uint32_t checksum=0,reserved=0;
         } audit;
         static_assert(sizeof(ReviewRecord)==168,"Review layout changed");
@@ -178,6 +258,11 @@ public:
             std::array<unsigned char,sizeof(audit)> copy{};DWORD got=0;
             check(ReadFile(h,copy.data(),static_cast<DWORD>(copy.size()),&got,nullptr) && got==copy.size() && std::memcmp(copy.data(),&audit,sizeof(audit))==0);
         }catch(...){CloseHandle(h);throw;}CloseHandle(h);
+        record.schedule={};
+        if(record.hold==exhausted && !audit.marker_present){
+            record.schedule.stage=4;
+            record.schedule.delay_ms=delays[3];
+        }
         record.attempts=0;record.retry_at={};record.phase=idle;record.hold=none;
         record.window_start=record.updated=now();save();
         if(audit.marker_present){std::array<unsigned char,32> marker{};check(read_marker(marker,true,&audit.marker));}

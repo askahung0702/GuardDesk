@@ -1,6 +1,7 @@
 """Cooperative worker lifetime, inherited from the fixed native SCM host."""
 import ctypes
 import re
+import os
 import threading
 from ctypes import wintypes as w
 
@@ -66,6 +67,13 @@ def exit_evidence(root,exc):
 
 
 def run(did,handle,stop):
+    try:return _run(did,handle,stop)
+    except MemoryError:
+        # Includes initialization before the protected diagnostic directory is ready.
+        raise SystemExit(8) from None
+
+
+def _run(did,handle,stop):
     if not isinstance(did,str) or not re.fullmatch('[0-9a-f]{24}',did):raise ValueError('Invalid service device')
     if type(handle) is not int or not 0<handle<2**64:raise ValueError('Invalid service lifetime handle')
     from .remote_trial import enabled as trial,worker as trial_worker
@@ -99,6 +107,34 @@ def run(did,handle,stop):
         if not owner or not adv.IsWellKnownSid(owner,22):raise PermissionError('Service stop event owner must be SYSTEM')
     finally:
         if descriptor:kernel.LocalFree(descriptor)
+    # An older host passes only the stop event. Child handles are inherited only
+    # by the coordinator and are never forwarded to desktop helpers or MSI.
+    progress=os.environ.pop('GUARDDESK_WORKER_PROGRESS',None)
+    signals=[]
+    signal_lock=threading.Lock()
+    kernel.SetEvent.argtypes=[w.HANDLE];kernel.SetEvent.restype=w.BOOL
+    kernel.SetHandleInformation.argtypes=[w.HANDLE,w.DWORD,w.DWORD];kernel.SetHandleInformation.restype=w.BOOL
+    if not kernel.SetHandleInformation(handle,1,0):raise ctypes.WinError(ctypes.get_last_error())
+    if progress is not None:
+        if not re.fullmatch(r'[0-9]{1,20},[0-9]{1,20}',progress):raise ValueError('Invalid service progress handles')
+        signals=list(map(int,progress.split(',')))
+        if len({handle,*signals})!=3 or not all(0<h<2**64 for h in signals):raise ValueError('Invalid service progress event')
+        for signal in signals:
+            owner=w.LPVOID();descriptor=w.LPVOID()
+            try:
+                error=adv.GetSecurityInfo(signal,6,1,ctypes.byref(owner),None,None,None,ctypes.byref(descriptor))
+                if error or not owner or not adv.IsWellKnownSid(owner,22):raise PermissionError('Invalid service progress owner')
+                if not kernel.SetHandleInformation(signal,1,0):raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                if descriptor:kernel.LocalFree(descriptor)
+        def pulse(lane):
+            with signal_lock:
+                if signals:kernel.SetEvent(signals[lane])
+        stop.worker_progress=pulse
+        # Arm this generation after validating both handles, including workers
+        # that subsequently hang during startup. The host grants a startup grace.
+        pulse(0)
+        pulse(1)
     data_root=folder(35);root=data_root/'USBControl'/did;config=root/'config.json'
     for path in (data_root,data_root/'USBControl',root,config):protected_tree(path,recursive=False)
     for suffix in ('.sqlite3','.sqlite3-wal','.sqlite3-shm'):
@@ -124,4 +160,7 @@ def run(did,handle,stop):
         raise
     finally:
         stop.set();finished.set();watcher.join(1);kernel.CloseHandle(handle)
+        with signal_lock:
+            for signal in signals:kernel.CloseHandle(signal)
+            signals.clear()
         fault_close(fault)

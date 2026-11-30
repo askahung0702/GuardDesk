@@ -39,6 +39,12 @@ class OnefileTest(unittest.TestCase):
         with patch('guarddesk.endpoint_package.files',return_value=[template]),patch('guarddesk.endpoint_package.public_connection',return_value=(descriptor,self.ca)):
             blob=executable(self.root,app);self.assertNotIn(b'must-not-export',blob);self.assertNotIn(b'PRIVATE KEY',blob)
             self.assertEqual(executable(None,app),template.read_bytes())
+    def test_signed_download_preserves_the_exact_template(self):
+        app=self.root/'app';(app/'_internal').mkdir(parents=True)
+        template=app/'_internal/GuardDeskMIS.exe';template.write_bytes(b'MZsigned fixture')
+        with patch('guarddesk.mis_onefile.FIXED_SIGNED_TEMPLATE',True),patch('guarddesk.endpoint_package.files',return_value=[template]),patch('guarddesk.endpoint_package.public_connection') as connection:
+            self.assertEqual(executable(self.root,app),template.read_bytes())
+            connection.assert_not_called()
     def test_optional_reason_retains_strict_input_boundary(self):
         for body in ({},{'reason':''},{'reason':'  '}):self.assertEqual(optional_reason(body),'')
         self.assertEqual(optional_reason({'reason':' help '}),'help')

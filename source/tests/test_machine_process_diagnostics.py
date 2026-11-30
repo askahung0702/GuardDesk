@@ -9,7 +9,7 @@ from guarddesk.machine_agent_windows import Child
 
 class ProcessDiagnosticsTests(unittest.TestCase):
     def supervisor(self,children):
-        s=Supervisor.__new__(Supervisor);s.children=children
+        s=Supervisor.__new__(Supervisor);s.children=children;s.states={};s.router=SimpleNamespace(ready={})
         return s
 
     def test_launched_handle_retains_pid_and_observation_time(self):
@@ -24,9 +24,17 @@ class ProcessDiagnosticsTests(unittest.TestCase):
         child=SimpleNamespace(pid=28208,launch_observed_at=123.5,token='SECRET',account='SECRET',alive=Mock(side_effect=AssertionError))
         s=self.supervisor({6:child});result=s.local_process_diagnostics()
         self.assertEqual(result['parent_pid'],os.getpid())
-        self.assertEqual(result['helpers'],[{'role':'machine_session_helper','pid':28208,'session_id':6,'launch_observed_at':123.5}])
+        self.assertEqual(result['helpers'],[{'role':'machine_session_helper','pid':28208,'session_id':6,'launch_observed_at':123.5,'last_local_heartbeat_age_seconds':None}])
         self.assertNotIn('SECRET',json.dumps(result));child.alive.assert_not_called()
         self.assertTrue(result['observations_not_liveness_proof'])
+
+    def test_local_heartbeat_age_tracks_same_logon_only(self):
+        s=self.supervisor({6:SimpleNamespace(pid=1,launch_observed_at=10)})
+        s.states={6:{'logon':'new'}};s.router.ready={(6,'old'):('v1',20)}
+        with patch('guarddesk.machine_agent.time.monotonic',return_value=30):
+            self.assertIsNone(s.local_process_diagnostics()['helpers'][0]['last_local_heartbeat_age_seconds'])
+            s.router.ready[(6,'new')]=('v1',27)
+            self.assertEqual(s.local_process_diagnostics()['helpers'][0]['last_local_heartbeat_age_seconds'],3)
 
     def test_capacity_bounded(self):
         s=self.supervisor({i:SimpleNamespace(pid=i+1,launch_observed_at=123.5) for i in range(50)})

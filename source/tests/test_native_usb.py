@@ -119,54 +119,14 @@ class NativeUsbTest(unittest.TestCase):
         with machine_instance('unit-usb',self.root.name):pass
 
 
-class InstallerShutdownTest(unittest.TestCase):
-    @unittest.skipUnless(os.name=='nt','Windows PowerShell installer')
-    def test_orphan_shutdown_preserves_other_commands_configs_and_reused_pids(self):
-        # Load only the reviewed shutdown functions; never run the installer or
-        # stop actual processes. Exercise Windows command-line matching in PS5.
-        script=r'''
-$ErrorActionPreference='Stop'
-$tokens=$null;$errors=$null
-$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:GUARDDESK_INSTALL_TEST_SCRIPT,[ref]$tokens,[ref]$errors)
-if($errors.Count){throw 'Installer parse failed'}
-foreach($name in @('Get-InstalledWorkers','Stop-InstalledWorker')){
-    $node=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)[0]
-    . ([scriptblock]::Create($node.Extent.Text))
-}
-$exe='C:\Program Files\GuardDeskPilot\USBControl\GuardDesk.exe'
-$config='C:\ProgramData\GuardDeskPilot\USBControl\test\config.json'
-function Reset-Worker([string]$command){
-    $script:fake=@([pscustomobject]@{ExecutablePath=$exe;CommandLine=$command;CreationDate='one';ProcessId=123})
-    $script:stopped=@();$script:reuse=$false;$script:natural=$false;$script:reads=0
-}
-function Get-CimInstance {param($ClassName,$Filter,$ErrorAction)
-    if($Filter -like 'ProcessId=*' -and $script:reuse){
-        $other=[pscustomobject]@{ExecutablePath=$exe;CommandLine=$script:fake[0].CommandLine;CreationDate='two';ProcessId=123}
-        $script:fake=@();return $other
-    }
-    if($Filter -like 'Name=*' -and $script:natural){$script:reads++;if($script:reads -gt 1){$script:fake=@()}}
-    return $script:fake
-}
-function Stop-Process {param($Id,[switch]$Force,$ErrorAction) $script:stopped+=@($Id);$script:fake=@()}
-function Start-Sleep {param($Milliseconds)}
-$worker='"'+$exe+'" usb-worker --extended --config "'+$config+'"'
-Reset-Worker $worker;Stop-InstalledWorker $exe $config 0
-if($script:stopped.Count -ne 1 -or $script:stopped[0] -ne 123){throw 'Owned orphan was not stopped'}
-foreach($command in @(('"'+$exe+'" browser-host --config "'+$config+'"'),($worker.Replace($config,$config+'.other')))){
-    Reset-Worker $command;$refused=$false
-    try {Stop-InstalledWorker $exe $config 0} catch {$refused=$true}
-    if(-not $refused -or $script:stopped.Count){throw 'Unrelated command/config was stopped'}
-}
-Reset-Worker $worker;$script:reuse=$true;Stop-InstalledWorker $exe $config 0
-if($script:stopped.Count){throw 'Reused PID was stopped'}
-Reset-Worker $worker;$script:natural=$true;Stop-InstalledWorker $exe $config
-if($script:stopped.Count){throw 'Graceful exit was forcibly stopped'}
-Write-Output 'installer-shutdown-passed'
-'''
-        installer=Path(__file__).resolve().parents[1]/'guarddesk/windows/install-usb.ps1'
-        result=subprocess.run([str(Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'),'-NoLogo','-NoProfile','-NonInteractive','-Command',script],env={**os.environ,'GUARDDESK_INSTALL_TEST_SCRIPT':str(installer)},capture_output=True,timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(result.returncode,0,result.stderr.decode('utf-8',errors='replace'))
-        self.assertIn(b'installer-shutdown-passed',result.stdout)
+class RetiredInstallerTest(unittest.TestCase):
+    def test_direct_install_repair_and_removal_refer_to_the_managed_entry(self):
+        from guarddesk.usb_install import SCRIPT
+        script=SCRIPT.read_text(encoding='utf-8-sig')
+        self.assertIn("ValidateSet('Install','Uninstall','Status')",script)
+        self.assertIn("company-provisioned signed GuardDesk setup entry",script)
+        for operation in ('Register-ScheduledTask','Unregister-ScheduledTask','Stop-Process','Set-Acl'):
+            self.assertNotIn(operation,script)
 
 
 if __name__=='__main__':unittest.main()

@@ -51,6 +51,10 @@ class ExplicitServiceUpgradeTest(ExplicitTrialUpgradeTest):
     def test_real_staging_install_resume_preserves_identity_cursor_and_outbox(self):
         from guarddesk.agent import Agent
         from guarddesk import usb_install
+        bootstrap = patch('guarddesk.installer_trust.trusted_bootstrap')
+        bootstrap.start(); self.addCleanup(bootstrap.stop)
+        authority = patch('guarddesk.installer_trust.require_enrollment_authority')
+        authority.start(); self.addCleanup(authority.stop)
         package=self.root/'package';program=package/'GuardDesk';program.mkdir(parents=True)
         with patch('guarddesk.machine_service.ENABLED',True):names=endpoint_package.required_files()
         hashes={}
@@ -70,7 +74,7 @@ class ExplicitServiceUpgradeTest(ExplicitTrialUpgradeTest):
         def install_native(path,**kwargs):
             actual=json.loads(path.read_text());self.assertEqual(actual['device_id'],self.settings['device_id'])
             self.assertEqual(actual['token'],self.settings['token'])
-            self.assertTrue((kwargs['source']/'GuardDesk.exe').is_file());native.append(True)
+            self.assertNotIn('source',kwargs);native.append(True)
         with patch('guarddesk.remote_trial.ENABLED',False),patch('guarddesk.machine_service.ENABLED',True),patch.object(endpoint_setup,'__version__','0.4.101'),patch('guarddesk.machine_agent_session.discover',return_value=self.machine),patch.object(endpoint_setup,'client_root',return_value=self.user),patch.object(endpoint_setup,'read_connection',return_value=(self.settings['server'],self.ca)),patch('guarddesk.windows_privilege.is_admin',return_value=False),patch.object(endpoint_setup,'active',return_value=False),patch.object(endpoint_setup,'session_ready',side_effect=lambda *a:bool(native)),patch.object(endpoint_setup,'remove_autostart_for_config'),patch.object(usb_install,'install',side_effect=install_native),patch.object(endpoint_setup,'enroll',side_effect=AssertionError('must not enroll')):
             result=endpoint_setup.install(connection,upgrade_existing=True)
         self.assertEqual(result['status'],'installed');self.assertEqual(len(native),1)

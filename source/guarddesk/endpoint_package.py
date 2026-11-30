@@ -27,6 +27,16 @@ def required_files():
     return {*package_roots(),'_internal/agent-release.json',
             *('_internal/remote/'+name for name in (*ENDPOINT_REMOTE_FILES,COHORT_MANIFEST))}
 
+# Check the token before loading even the ordinary per-user enrollment EXE.
+# __APPDIR__ is cmd.exe's own directory. Clear a same-named environment override.
+STANDARD_USER_CHECK = (
+    'setlocal EnableExtensions DisableDelayedExpansion', 'set "__APPDIR__="',
+    'set "ComSpec=%__APPDIR__%cmd.exe"',
+    '"%__APPDIR__%whoami.exe" /groups /fo csv /nh | "%__APPDIR__%findstr.exe" /R /C:"S-1-16-8192[^0-9]" /C:"S-1-16-8448[^0-9]" >nul',
+    'if not errorlevel 1 goto :standard_user',
+    'echo Open this entry as the signed-in standard user. MIS approves the separate signed installer.',
+    'echo ExitCode=5','pause','exit /b 5',':standard_user')
+
 def _endpoint_entry(upgrade=False):
     # Keep CMD control flow ASCII/CRLF. Localized product messages belong in
     # the executable/readme, not a batch file whose parser code page varies.
@@ -35,11 +45,13 @@ def _endpoint_entry(upgrade=False):
     lines=['@echo off','setlocal DisableDelayedExpansion',
         'title GuardDesk '+label,
         'echo GuardDesk: '+('upgrade the existing identity; no new enrollment.' if upgrade else 'endpoint setup.'),
-        'echo Extract the COMPLETE endpoint ZIP first. Approve Windows UAC when requested.']
+        'echo Extract the COMPLETE endpoint ZIP first.',
+        'echo MIS must provision the signed GuardDeskSetup entry before Windows UAC.']
     for name in ('GuardDesk\\GuardDesk.exe','GuardDesk\\GuardDeskAgent.exe',
             'GuardDesk\\_internal\\agent-release.json','endpoint-files.json',
             'endpoint-connection.json','update-trust.json'):
         lines+=['set "missing_file='+name+'"','if not exist "%~dp0%missing_file%" goto :missing']
+    lines += STANDARD_USER_CHECK
     lines+=['"%~dp0GuardDesk\\GuardDesk.exe" endpoint-setup'+flag+' --connection "%~dp0endpoint-connection.json"',
         'set "setup_result=%errorlevel%"','echo ExitCode=%setup_result%',
         'if not "%setup_result%"=="0" echo Setup incomplete. Preserve the installed identity and diagnostic report.',

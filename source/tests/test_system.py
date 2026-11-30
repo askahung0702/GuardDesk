@@ -24,6 +24,8 @@ from guarddesk.vault import load_key, encrypt, decrypt
 
 class SystemTest(unittest.TestCase):
     def setUp(self):
+        from tools.development_host_policy import require_fixture_host
+        require_fixture_host()
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         # Real automatic publication now keeps the org CRX signer beside DB.

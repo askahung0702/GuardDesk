@@ -27,6 +27,22 @@ def assert_quiescent(root,include_install=True):
         if phase is not None and phase not in ('healthy','rolled_back','complete','failed_before_switch'):
             raise JournalStateError('journal_in_progress')
 
+def verify_private_parent(path, security):
+    """Check that an existing private child cannot be replaced through its parent."""
+    from .source_permissions import TRUSTED_INSTALLER, SYSTEM, ADMINISTRATORS, WRITE_SOURCE, NON_GRANTING
+    owner, entries = security.descriptor(path)
+    allowed = {TRUSTED_INSTALLER, SYSTEM, ADMINISTRATORS}
+    if owner not in allowed:
+        raise OSError('安裝父目錄擁有者不受信任')
+    # ProgramData can grant sibling creation and write attributes/EA (0x116).
+    # DELETE_CHILD, DELETE, DACL, owner and generic writes still prevent use.
+    for kind, flags, mask, trustee in entries:
+        if flags & 8 or kind in NON_GRANTING:
+            continue
+        if mask & (WRITE_SOURCE & ~0x116) and (kind != 0 or trustee not in allowed):
+            raise OSError('安裝父目錄可由非信任帳戶替換子目錄')
+
+
 class ProtectedFiles:
     def protect(self,path,create=False,*,exist_ok=True):
         from ctypes import wintypes as w
@@ -36,17 +52,8 @@ class ProtectedFiles:
         if create and exist_ok and path.exists():
             protected_tree(path,recursive=False);return
         if create:
-            from .source_permissions import WindowsSecurity,TRUSTED_INSTALLER,SYSTEM,ADMINISTRATORS,WRITE_SOURCE,NON_GRANTING
-            owner,entries=WindowsSecurity().descriptor(path.parent)
-            allowed={TRUSTED_INSTALLER,SYSTEM,ADMINISTRATORS}
-            if owner not in allowed:raise OSError('安裝父目錄擁有者不受信任')
-            for kind,inheritance,mask,trustee in entries:
-                if inheritance&8 or kind in NON_GRANTING:continue
-                # Windows ProgramData normally lets Users add siblings and
-                # write the parent's attributes/EA (0x116). These rights do
-                # not replace a private child; DELETE_CHILD, DELETE, owner,
-                # DACL and generic writes remain rejected.
-                if mask&(WRITE_SOURCE & ~0x116) and (kind!=0 or trustee not in allowed):raise OSError('安裝父目錄可由非信任帳戶替換子目錄')
+            from .source_permissions import WindowsSecurity
+            verify_private_parent(path.parent, WindowsSecurity())
         kernel=ctypes.WinDLL('kernel32',use_last_error=True);adv=ctypes.WinDLL('advapi32',use_last_error=True)
         descriptor=w.LPVOID();owner=w.LPVOID();acl=w.LPVOID();present=w.BOOL();defaulted=w.BOOL()
         adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes=[w.LPCWSTR,w.DWORD,ctypes.POINTER(w.LPVOID),w.LPVOID];adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype=w.BOOL

@@ -47,7 +47,7 @@ def candidate_size(source):
 
 def inspect(device_id):
     from .windows_privilege import is_admin
-    from .update_native import folder,check_installed,probe
+    from .update_native import folder,check_installed,probe_verified_programs
     from .transaction_status import read_phase
     from .release_scope import profile
     from .update_storage import budget
@@ -59,7 +59,7 @@ def inspect(device_id):
     checked=check_installed(device_id)
     if not checked['passed']:return {**checked,'capacity_passed':False,'center_confirmation_required':True}
     source=Path(sys.executable).resolve().parent;candidate=candidate_size(source)
-    installed=probe(folder(0x26)/'Updater');root=folder(0x23)/'USBControl'/device_id/'updates'
+    installed=probe_verified_programs(folder(0x26)/'Updater');root=folder(0x23)/'USBControl'/device_id/'updates'
     usage=budget([folder(0x26),root],0)
     projected=usage['used_bytes']+candidate['compressed_bytes']+candidate['incoming_bytes']
     legacy=packages.version(installed)<packages.version('0.4.69')
