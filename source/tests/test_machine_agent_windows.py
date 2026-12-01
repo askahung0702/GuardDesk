@@ -74,6 +74,21 @@ class WindowsTransportTest(unittest.TestCase):
             self.assertTrue(reply['ok']);self.assertNotEqual(owner,'S-1-5-18')
             with self.assertRaises(PermissionError):windows.request('/local/status',{},timeout=1)
 
+    def test_installer_status_uses_actual_pipe_session_and_sid_only_for_read(self):
+        with self.listener() as (listener, router, states, calls, session):
+            with patch.object(windows, 'process_lease', side_effect=PermissionError('installer image')):
+                reply, _ = self.raw('/local/heartbeat-status', {})
+                self.assertTrue(reply['ok'])
+                self.assertFalse(reply['result']['confirmed'])
+                wrong, _ = self.raw('/local/heartbeat-status', {'session': session})
+                self.assertFalse(wrong['ok'])
+                forbidden, _ = self.raw('/api/agent/heartbeat', {'inventory': {}}, router.generation)
+                self.assertFalse(forbidden['ok'])
+                states[session]['sid'] = 'S-1-5-21-999'
+                wrong, _ = self.raw('/local/heartbeat-status', {})
+                self.assertFalse(wrong['ok'])
+                self.assertEqual(calls, [])
+
     def test_actual_pid_sid_session_authenticated_and_old_generation_rejected(self):
         with self.listener() as (listener,router,states,calls,session):
             reply,_=self.raw('/local/bootstrap',{})

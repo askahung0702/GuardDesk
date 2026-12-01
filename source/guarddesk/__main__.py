@@ -34,6 +34,10 @@ def main():
     setup.add_argument('--root', help='專用資料目錄；必須尚不存在')
     check = sub.add_parser('server-check', help='檢查 Server 設定、既有資料庫與 TLS；不啟動、不建立資料庫')
     check.add_argument('--config', required=True)
+    domain_tls = sub.add_parser('prepare-server-domain-tls', help='用既有 GuardDesk CA 準備包含主機名稱的 HTTPS 憑證')
+    domain_tls.add_argument('--config', required=True)
+    domain_tls.add_argument('--hostname', required=True)
+    domain_tls.add_argument('--output', required=True, help='尚不存在的私有輸出資料夾')
     register = sub.add_parser("enroll")
     register.add_argument("--server")
     register.add_argument('--connection', help='MIS 提供的 endpoint-connection.json')
@@ -49,6 +53,12 @@ def main():
     endpoint = sub.add_parser('endpoint-setup', help='輸入註冊碼後接續安裝原生元件及登入自動啟動')
     endpoint.add_argument('--connection', required=True)
     endpoint.add_argument('--upgrade-existing', action='store_true', help='明確升級同中心、同原身分的既有全機 Agent，不建立新端點')
+    msi_activation = endpoint.add_mutually_exclusive_group()
+    msi_activation.add_argument('--msi-interactive', action='store_true', help=argparse.SUPPRESS)
+    msi_activation.add_argument('--msi-domain', action='store_true', help=argparse.SUPPRESS)
+    msi_activation.add_argument('--msi-download', help=argparse.SUPPRESS)
+    domain_prepare = sub.add_parser('endpoint-msi-domain-prepare', help=argparse.SUPPRESS)
+    domain_prepare.add_argument('user_sid')
     native_setup = sub.add_parser('endpoint-native-install', help='安裝入口的 UAC 子程序；使用者請雙擊 Setup-Endpoint.cmd')
     native_setup.add_argument('--config', required=True)
     native_setup.add_argument('--action', choices=['Install', 'Uninstall', 'Status'], required=True)
@@ -228,6 +238,9 @@ def main():
     elif args.command == 'server-check':
         from .server_config import load, check
         print(json.dumps(check(load(args.config)), ensure_ascii=False, indent=2))
+    elif args.command == 'prepare-server-domain-tls':
+        from .server_tls_alias import prepare
+        print(json.dumps(prepare(args.config, args.hostname, args.output), ensure_ascii=False, indent=2))
     elif args.command == "enroll":
         embedded_code = None
         url, ca = args.server or 'http://127.0.0.1:8787', args.ca
@@ -271,14 +284,29 @@ def main():
         from .update_client import apply_user
         apply_user(args.config,args.job_id)
     elif args.command == 'endpoint-setup':
+        if args.msi_interactive or args.msi_domain or args.msi_download is not None:
+            if args.upgrade_existing:
+                raise ValueError('請由管理中心更新既有 Agent。')
+            from .endpoint_msi_session import activate
+            raise SystemExit(activate(args.connection, domain_enrollment=args.msi_domain, downloaded_msi=args.msi_download))
         from .endpoint_setup import install
         result=install(args.connection,upgrade_existing=True) if args.upgrade_existing else install(args.connection)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
         from .remote_trial import enabled
         if enabled():
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             print('完成：僅遠端協助測試元件已啟動；請由測試中心核對連線，UAC／效能仍待驗收。')
         else:
-            print('完成：一般 Agent 已在背景啟動，以後使用者登入會自動執行。請由 MIS 核對端點在線與策略狀態。')
+            from .endpoint_setup import confirm_center_online
+            print('正在確認管理中心是否已收到本次登入工作階段的一般 Agent 心跳。', flush=True)
+            result = confirm_center_online(result)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if result['center_connection'] != 'confirmed':
+                print('本機已安裝。尚未取得中心心跳確認，端點身分與待送資料已保留。')
+                raise SystemExit(3)
+            print('本機已安裝，管理中心已確認收到此端點的一般 Agent 心跳。')
+    elif args.command == 'endpoint-msi-domain-prepare':
+        from .domain_install import prepare_identity
+        prepare_identity(args.user_sid)
     elif args.command == 'machine-session':
         from .machine_agent_session import run
         run(args.parent, stop)

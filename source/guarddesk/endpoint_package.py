@@ -54,8 +54,11 @@ def _endpoint_entry(upgrade=False):
     lines += STANDARD_USER_CHECK
     lines+=['"%~dp0GuardDesk\\GuardDesk.exe" endpoint-setup'+flag+' --connection "%~dp0endpoint-connection.json"',
         'set "setup_result=%errorlevel%"','echo ExitCode=%setup_result%',
+        'if "%setup_result%"=="3" goto :center_pending',
         'if not "%setup_result%"=="0" echo Setup incomplete. Preserve the installed identity and diagnostic report.',
-        'pause','exit /b %setup_result%',':missing','echo ERROR: Required package file is missing:',
+        'pause','exit /b %setup_result%',':center_pending',
+        'echo Installed locally. Waiting for confirmation of an Agent heartbeat from the management center.',
+        'pause','exit /b 3',':missing','echo ERROR: Required package file is missing:',
         'echo "%~dp0%missing_file%"',
         'echo Use the complete GuardDesk-Endpoint ZIP from the management center.',
         'echo Endpoint-Connection.zip alone cannot install or upgrade an Agent.',
@@ -182,7 +185,7 @@ def build(source, connection_zip, output,*,version=None,manifest_sha256=None):
             '一般 Setup-Endpoint.cmd 仍不會覆蓋已完成的安裝。新裝使用 Setup，原身分升級使用 Upgrade。\n'
             '升級完成後，須在中心核對原生、一般 Agent 與獨立更新器均為目標版本；後續再驗收一次集中更新。\n').encode('utf-8-sig'))
         archive.writestr('Connect-Endpoint.cmd', SETUP)
-        archive.writestr('README-Endpoint.txt', f'GuardDesk {__version__} 端點簡易安裝（內部未簽章試用版）\n1. 將整份 ZIP 解壓到本機私人資料夾。\n2. 以實際使用者身分雙擊 Setup-Endpoint.cmd，不要先以管理員執行。\n3. 新版包已內建共用部署碼，自動註冊，不必輸入 IP 或註冊碼；舊版未內建碼時才需手動輸入。\n4. 由 MIS 核准 Windows 管理員 UAC，等待完成。\n一般 Agent 於使用者登入後自動啟動；原生 USB／程序元件於開機啟動。\n全機程式位於 %ProgramFiles%\\GuardDeskPilot，受保護設定位於 %ProgramData%\\GuardDeskPilot；登入者的私人佇列仍位於 %LOCALAPPDATA%\\GuardDeskPilotClient，請勿刪除這些資料夾。\n0.4.12 起 Chrome／Edge 一般瀏覽紀錄由 Agent 自動收集，不需另裝擴充或設定瀏覽器；需開啟網址稽核策略，不涵蓋無痕與未保存紀錄。網站上傳限速仍使用原擴充與代理機制。\n若取消 UAC 或安裝中斷，雙擊同一個 Setup-Endpoint.cmd 重試，沿用原端點與待補送資料；不需要手動執行 PS1。安裝會顯示五個步驟；失敗請保留視窗內容及 %LOCALAPPDATA%\\GuardDeskPilotClient\\runtime\\agent\\installation-diagnostic.json 給 MIS。公司腳本簽章政策仍須遵守；安裝器不會略過政策。\n安裝包內含共用註冊祕密，只交內部授權人員保管。僅使用 MIS 提供的包；安裝後由 MIS 核對在線、收集器及策略實際套用狀態。\n')
+        archive.writestr('README-Endpoint.txt', f'GuardDesk {__version__} 端點簡易安裝（內部未簽章試用版）\n1. 將整份 ZIP 解壓到本機私人資料夾。\n2. 以實際使用者身分雙擊 Setup-Endpoint.cmd，不要先以管理員執行。\n3. 新版包已內建共用部署碼，自動註冊，不必輸入 IP 或註冊碼；舊版未內建碼時才需手動輸入。\n4. 由 MIS 核准 Windows 管理員 UAC，等待完成。\n一般 Agent 於使用者登入後自動啟動；原生 USB／程序元件於開機啟動。\n全機程式位於 %ProgramFiles%\\GuardDeskPilot，受保護設定位於 %ProgramData%\\GuardDeskPilot；登入者的私人佇列仍位於 %LOCALAPPDATA%\\GuardDeskPilotClient，請勿刪除這些資料夾。\n0.4.12 起 Chrome／Edge 一般瀏覽紀錄由 Agent 自動收集，不需另裝擴充或設定瀏覽器；需開啟網址稽核策略，不涵蓋無痕與未保存紀錄。網站上傳限速仍使用原擴充與代理機制。\n若取消 UAC 或安裝中斷，雙擊同一個 Setup-Endpoint.cmd 重試，沿用原端點與待補送資料；不需要手動執行 PS1。安裝會顯示五個步驟；失敗請保留視窗內容及 %LOCALAPPDATA%\\GuardDeskPilotClient\\runtime\\agent\\installation-diagnostic.json 給 MIS。公司腳本簽章政策仍須遵守；安裝器不會略過政策。\n安裝包內含共用註冊祕密，只交所內授權人員保管。僅使用 MIS 提供的包；安裝後由 MIS 核對在線、收集器及策略實際套用狀態。\n')
     return output
 
 

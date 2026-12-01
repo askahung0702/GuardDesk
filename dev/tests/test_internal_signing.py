@@ -1,5 +1,7 @@
 from pathlib import Path
 import json
+import subprocess
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -7,7 +9,7 @@ from unittest.mock import patch
 
 DEV = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(DEV), str(DEV.parent / 'source')]
-from internal_signing import InternalSigner
+from internal_signing import InternalSigner, TIMESTAMP_AUTHORITY
 from signed_management import signed_cohort, sign_product
 from worktree import digest
 from guarddesk.endpoint_payload import METADATA, project
@@ -42,6 +44,50 @@ class SigningTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Unexpected Authenticode'):
                     self.signer.sign_build_file(image, expected)
         self.assertEqual(digest(image), expected)
+
+    def test_timestamp_must_verify_before_replacing_any_build_artifact(self):
+        cert = self.root / 'publisher.cer'
+        signer = InternalSigner(cert, digest(cert), timestamp=True)
+        image = self.root / 'GuardDesk.exe'
+        image.write_bytes(b'owned build fixture')
+        expected = digest(image)
+
+        def tool(args, **kwargs):
+            if args[1]=='sign':
+                self.assertEqual(args[-5:-1], ['/tr', TIMESTAMP_AUTHORITY, '/td', 'SHA256'])
+                with Path(args[-1]).open('ab') as stream:
+                    stream.write(b' signature and timestamp fixture')
+            else:
+                self.assertEqual(args[1:-1], ['verify', '/pa', '/all', '/tw'])
+                return SimpleNamespace(returncode=2)
+
+        with patch('internal_signing.subprocess.run', side_effect=tool), \
+             patch('guarddesk.native_browser_identity.signed_publisher', return_value=signer.publisher):
+            with self.assertRaisesRegex(ValueError, 'timestamp check failed'):
+                signer.sign_build_file(image, expected)
+        self.assertEqual(digest(image), expected)
+
+    def test_transient_timestamp_retry_uses_pristine_bytes(self):
+        cert = self.root / 'publisher.cer'
+        signer = InternalSigner(cert, digest(cert), timestamp=True)
+        original = self.root / 'unsigned.exe'
+        target = self.root / 'signed.exe'
+        payload = b'original bytes'
+        original.write_bytes(payload)
+        attempts = []
+
+        def tool(args, **kwargs):
+            stage = Path(args[-1])
+            attempts.append(stage.read_bytes())
+            stage.write_bytes(payload + b' signature')
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(1, args, stderr=b'timestamp server unavailable')
+
+        with patch('internal_signing.subprocess.run', side_effect=tool), patch('internal_signing.time.sleep'):
+            signer.sign_copy(original, target, digest(original))
+        self.assertEqual(attempts, [payload, payload])
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertEqual(target.read_bytes(), payload + b' signature')
 
     def test_signed_cohort_and_projected_manifest_use_final_hashes(self):
         unsigned = self.root / 'unsigned'

@@ -160,7 +160,7 @@ def run():
             fixture_data=scan_watch/'programdata'
             fixture_health=fixture_data/'GuardDeskPilot/USBControl'/('a'*24)/'broker-health.json'
             fixture_health.parent.mkdir(parents=True);fixture_health.write_text('synthetic health only')
-            for profile in ('DEV','user1'):
+            for profile in ('AU','JN'):
                 user_file=scan_watch/'Profiles'/profile/'workspace/fixture.py'
                 user_file.parent.mkdir(parents=True);user_file.write_text('synthetic development file')
             fixture_user_rule=str(scan_watch/'Profiles/{user}/workspace')
@@ -228,12 +228,12 @@ def run():
                 original_health=dict(db.execute("SELECT * FROM events WHERE event_id='historic-health'").fetchone())
             health_batch=[{'event_id':eid,'kind':kind,'severity':level,'occurred':time.time(),'details':details} for eid,kind,level,details in health_cases]
             for _ in range(2):assert legacy.call('/api/agent/events',{'events':health_batch})['accepted']==[e['event_id'] for e in health_batch]
-            user_cases=[('skip-user-dev','file.created',{'path':r'D:\Users\dev\workspace\main.py'}),
-                        ('skip-user-user1','file.opened',{'path':r'D:\Users\user1\workspace\main.py'}),
-                        ('keep-user-doc','file.opened',{'path':r'D:\Users\user1\Documents\main.py'}),
-                        ('keep-user-prefix','file.created',{'path':r'D:\Users\user1\workspace2\main.py'}),
-                        ('keep-user-boundary','file.moved',{'source_path':r'D:\Users\user1\workspace\main.py','destination_path':r'D:\Users\user1\Documents\main.py'}),
-                        ('keep-user-gap','agent.audit_gap',{'path':r'D:\Users\user1\workspace\main.py'})]
+            user_cases=[('skip-user-au','file.created',{'path':r'D:\Users\AU\workspace\main.py'}),
+                        ('skip-user-jn','file.opened',{'path':r'D:\Users\JN\workspace\main.py'}),
+                        ('keep-user-doc','file.opened',{'path':r'D:\Users\JN\Documents\main.py'}),
+                        ('keep-user-prefix','file.created',{'path':r'D:\Users\JN\workspace2\main.py'}),
+                        ('keep-user-boundary','file.moved',{'source_path':r'D:\Users\JN\workspace\main.py','destination_path':r'D:\Users\JN\Documents\main.py'}),
+                        ('keep-user-gap','agent.audit_gap',{'path':r'D:\Users\JN\workspace\main.py'})]
             user_batch=[{'event_id':eid,'kind':kind,'severity':'info','occurred':time.time(),'details':details} for eid,kind,details in user_cases]
             for _ in range(2):assert legacy.call('/api/agent/events',{'events':user_batch})['accepted']==[e['event_id'] for e in user_batch]
             extended=legacy.call('/api/agent/extended-policy',{})
@@ -310,6 +310,8 @@ def run():
         with zipfile.ZipFile(easy_root/'Endpoint-Connection.zip') as bundle:
             assert not any(b'PRIVATE KEY' in bundle.read(p) for p in bundle.namelist())
             assert 'Connect-Endpoint.cmd' in bundle.namelist()
+            shared_code=json.loads(bundle.read('endpoint-connection.json'))['deployment_code']
+            pinned=json.loads(bundle.read('update-trust.json'))['public_key']
         assert '--open-console' in (easy_root/'Start-Management.cmd').read_text(encoding='utf-8')
         optimizer_cmd=(easy_root/'Optimize-Storage.cmd').read_bytes()
         assert b'optimize-storage --config' in optimizer_cmd and b'\n' not in optimizer_cmd.replace(b'\r\n',b'')
@@ -352,15 +354,15 @@ def run():
                 headers={'Content-Type':'application/json','X-CSRF-Token':session['csrf']})
             with local.open(all_remote,timeout=5) as response:assert json.load(response)['ok']
             package_request=urllib.request.Request(console+'/api/endpoint-package',data=b'{}',headers={'Content-Type':'application/json','X-CSRF-Token':session['csrf']})
-            with local.open(package_request,timeout=30) as response:
-                downloaded=scratch/'frozen-endpoint.zip';downloaded.write_bytes(response.read())
-                assert response.headers['Cache-Control']=='no-store'
-            with zipfile.ZipFile(downloaded) as bundle:
-                assert 'Setup-Endpoint.cmd' in bundle.namelist()
-                assert hashlib.sha256(bundle.read('GuardDesk/GuardDeskAgent.exe')).hexdigest()==hashlib.sha256(gui.read_bytes()).hexdigest()
-                assert not any(name.endswith('.key') or 'runtime' in name.split('/') for name in bundle.namelist())
-                shared_code=json.loads(bundle.read('endpoint-connection.json'))['deployment_code']
-                pinned=json.loads(bundle.read('update-trust.json'))['public_key']
+            # This fresh fixture has its own CA and update key. No signed manual
+            # installer for another center may be returned, even if bundled.
+            try:
+                with local.open(package_request,timeout=30):
+                    raise AssertionError('Unexpected manual installer for a fresh fixture center')
+            except urllib.error.HTTPError as unavailable:
+                assert unavailable.code==409
+                assert unavailable.headers['Cache-Control']=='no-store'
+                assert 'MSI' in json.load(unavailable)['error']
             # Import actual frozen application bytes, not mock executable fixtures.
             candidate=scratch/'update-release.zip';program_files={p.relative_to(exe.parent).as_posix():p for p in exe.parent.rglob('*') if p.is_file()}
             manifest_hashes={'GuardDesk/'+name:hashlib.sha256(path.read_bytes()).hexdigest() for name,path in program_files.items()}
@@ -575,13 +577,13 @@ def run():
         'frozen independent MIS viewer opens its own Tk login window and closes cleanly without a remote session',
         'viewer stays under _internal and application paths satisfy the existing updater whitelist; setup creates Start-Remote.cmd',
         'frozen version/update protocol probe succeeds; frozen server imports actual application bytes, signs a device-scoped job, and serves verified authenticated update bytes over HTTPS',
-        'frozen shared package enrolls two independent endpoints over verified HTTPS; revoked code denied while existing endpoint heartbeat remains valid',
-        'frozen authenticated management endpoint exports a single ZIP with the exact tested GUI binary with public CA and embedded reusable bootstrap',
+        'frozen setup connection bundle enrolls two independent endpoints over verified HTTPS; revoked code denied while existing endpoint heartbeat remains valid',
+        'frozen manual installer download reports unavailable on a fresh center with no matching approved MSI',
         'frozen interactive server setup imports old fixture DB and creates private transport material',
         'frozen console accepts one-character MIS password and creates a one-character support password',
         'frozen wizard accepts a precreated empty folder and detects an existing installation without further prompts',
         'frozen local-only HTTP console and agent-only HTTPS run together; remote management UI denied',
-        'exported endpoint ZIP contains no private keys; generated launcher targets the setup config'])
+        'setup-generated endpoint ZIP contains no private keys; generated launcher targets the setup config'])
     (root/'evidence/packaged-smoke.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps({k:v for k,v in report.items() if k!='application_files'}))
 

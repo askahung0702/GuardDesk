@@ -1,9 +1,11 @@
 """Exercise the broker's fixed Defender channel using synthetic Windows event XML."""
 import json
+import io
 import re
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
@@ -206,6 +208,93 @@ class DiagnosticTests(unittest.TestCase):
         self.observer.path.write_text('{}', encoding='utf-8')
         self.assertEqual(self.poll(), view('unknown'))
         self.assertEqual(self.observer.path.read_text(encoding='utf-8'), '{}')
+
+
+class InstallFailureObservationsTest(unittest.TestCase):
+    def setUp(self):
+        self.log = self.enterContext(patch.object(diagnostics, 'EventLog')).return_value
+        self.enterContext(patch('guarddesk.update_native.folder', return_value=PureWindowsPath(TARGET).parents[1]))
+        self.enterContext(patch.object(diagnostics.time, 'time', return_value=BASE+60))
+        self.updater = TARGET.replace('USBControl', 'Updater')
+
+    def test_separate_detection_from_successful_quarantine_by_installed_path(self):
+        self.log.read.return_value = [
+            quarantine(14, self.updater, **{'Error Code':'0x80070005'}),
+            quarantine(13, TARGET, **{'Action ID':'3'}),
+            xml_record(12, 1116, {'Path':'file:_'+TARGET, 'Process Name':self.updater, 'Process SHA256':'a'*64}),
+            quarantine(11, self.updater, **{'File SHA-256':'B'*64}),
+            quarantine(10, TARGET+'.old'), quarantine(9, self.updater)]
+        result = diagnostics.install_failure_observations(BASE+10, ended=BASE+13)
+        self.assertEqual(result['read_status'], 'ok')
+        self.assertEqual([(e['role'],e['action'],e['record_id']) for e in result['events']],
+                         [('updater','quarantined',11), ('native_worker','detected',12)])
+        self.assertEqual(result['events'][0]['event_file_sha256'], 'b'*64)
+        self.assertNotIn('event_file_sha256', result['events'][1])
+        args, kwargs = self.log.read.call_args
+        self.assertIn('@SystemTime>=', args[0])
+        self.assertIn('@SystemTime<=', args[0])
+        self.assertEqual(kwargs, {'limit':65, 'reverse':True})
+        self.assertNotIn('GuardDesk.exe', json.dumps(result))
+
+    def test_multi_resource_or_generic_hash_does_not_identify_quarantined_bytes(self):
+        for path, fields in [
+                ('file:_'+self.updater+'; regkey:_private-setting', {'File SHA256':'a'*64}),
+                ('file:_'+self.updater+'; file:_'+TARGET, {'File SHA256':'a'*64}),
+                ('file:_'+self.updater, {'SHA256':'a'*64}),
+                ('file:_'+self.updater, {'File SHA256':'not-a-hash'})]:
+            with self.subTest(path=path, fields=fields):
+                self.log.read.return_value = [quarantine(10, Path=path, **fields)]
+                result = diagnostics.install_failure_observations(BASE)
+                self.assertGreater(len(result['events']), 0)
+                for event in result['events']:
+                    self.assertEqual(event['event_id'], 1117)
+                    self.assertNotIn('event_file_sha256', event)
+                self.assertNotIn('private-setting', json.dumps(result))
+
+    def test_permission_clock_and_scan_limits_do_not_create_false_absence(self):
+        self.assertEqual(diagnostics.install_failure_observations(BASE+61), {'read_status':'unavailable','events':[]})
+        self.log.read.assert_not_called()
+        self.log.read.side_effect = OSError('denied at a private path')
+        self.assertEqual(diagnostics.install_failure_observations(BASE), {'read_status':'unavailable','events':[]})
+        self.log.read.side_effect = None
+        self.log.read.return_value = [quarantine(10, self.updater)]*65
+        result = diagnostics.install_failure_observations(BASE)
+        self.assertEqual(result['read_status'], 'partial')
+        self.assertEqual(len(result['events']), 1)
+
+    def test_installer_saves_local_evidence_without_replacing_the_actual_failure(self):
+        from guarddesk import endpoint_setup
+        from guarddesk.usb_install import InstallError, diagnostic
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            root = package/'private-client'
+            root.mkdir()
+            ca = package/'ca.pem'
+            ca.write_bytes(b'fixture')
+            connection = package/'connection.json'
+            connection.write_text('{}')
+            (package/'update-trust.json').write_text('{}')
+            config = root/'runtime/agent/config.json'
+            (root/'endpoint-install.json').write_text(json.dumps({'product':'GuardDeskEndpoint','phase':'created','config':str(config)}))
+            self.enterContext(patch('guarddesk.windows_privilege.is_admin', return_value=False))
+            self.enterContext(patch('guarddesk.installer_trust.trusted_bootstrap'))
+            self.enterContext(patch('guarddesk.installer_trust.require_enrollment_authority'))
+            self.enterContext(patch('guarddesk.update_packages.trust_file', return_value='fixture-pin'))
+            self.enterContext(patch.object(endpoint_setup, 'read_connection', return_value=('https://fixture.test',ca)))
+            self.enterContext(patch.object(endpoint_setup, 'stage_application', return_value=package))
+            self.enterContext(patch.object(endpoint_setup, 'enroll', side_effect=lambda path,*a,**kw:path.write_text('{}')))
+            failure = InstallError(diagnostic(1, 'GUARDDESK_STAGE=register_tasks\noriginal failure'))
+            self.enterContext(patch('guarddesk.usb_install.install', side_effect=failure))
+            self.log.read.return_value = [quarantine(60, self.updater)]
+            console = io.StringIO()
+            with redirect_stdout(console), self.assertRaises(InstallError):
+                endpoint_setup._install(connection, root, token_provider=lambda:'fixture')
+            saved = json.loads((config.parent/'installation-diagnostic.json').read_text())
+            self.assertEqual(saved['stage'], 'register_tasks')
+            self.assertIn('original failure', saved['detail'])
+            self.assertEqual(saved['defender_during_install']['events'][0]['role'], 'updater')
+            self.assertIn('隔離更新器', console.getvalue())
 
 
 if __name__ == '__main__':

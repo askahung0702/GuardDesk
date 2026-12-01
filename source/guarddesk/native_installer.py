@@ -24,6 +24,11 @@ from .update_native import folder, protected_tree, system_tool, process_image
 
 NS='http://schemas.microsoft.com/windows/2004/02/mit/task'
 
+LIFECYCLE_ROLES = {'native': '原生元件', 'updater': '更新器'}
+LIFECYCLE_OPERATIONS = {'register': '註冊', 'verify_registration': '核對註冊設定',
+                        'start': '啟動', 'confirm_health': '確認健康回報'}
+ANTIMALWARE_WINERRORS = {225, 226}
+
 
 class NativeInstallFailure(OSError):
     def __init__(self,stage,cause,recovery,failures=None):
@@ -37,6 +42,26 @@ class InstallObservationError(OSError):
     def __init__(self,message,evidence):
         self.evidence=evidence
         super().__init__(message+'\nGUARDDESK_OBSERVATION='+json.dumps(evidence,ensure_ascii=True,separators=(',',':')))
+
+
+class InstallProtectionBlock(InstallObservationError):
+    def __init__(self, evidence):
+        super().__init__('Windows 防護已阻擋本次安裝的程式。', evidence)
+
+
+def install_protection_block(ops, started, original=None):
+    if isinstance(original, InstallProtectionBlock):
+        return original
+    for error in (original, getattr(original, '__cause__', None)):
+        code = getattr(error, 'winerror', None)
+        if type(code) is int and code in ANTIMALWARE_WINERRORS:
+            return InstallProtectionBlock({'operation':'install_protection_block', 'winerror':code})
+    observe = getattr(ops, 'install_quarantines', None)
+    if started is not None and observe is not None:
+        quarantines = observe(started)
+        if quarantines:
+            return InstallProtectionBlock({'operation':'install_protection_block', 'defender_quarantines':quarantines})
+    return None
 
 
 def failure_evidence(operation,error):
@@ -228,6 +253,11 @@ class Windows(ProtectedFiles):
         from .context_permissions import prepare_staged_runtime
         return prepare_staged_runtime(stage)
 
+    def install_quarantines(self, started):
+        from .defender_diagnostic import install_failure_observations
+        result = install_failure_observations(started)
+        return [row for row in result['events'] if row['action'] == 'quarantined']
+
     def names(self):
         result=self.command(['/Query','/FO','CSV','/NH'])
         if len(result)>8*1024*1024:raise OSError('工作清單過大，未進行安裝')
@@ -237,7 +267,9 @@ class Windows(ProtectedFiles):
 
     def command(self,arguments):
         result=subprocess.run([system_tool('schtasks.exe'),*arguments],capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode:raise OSError('Windows 工作排程操作失敗（代碼 '+str(result.returncode)+'），保留既有安裝')
+        if result.returncode:
+            raise InstallObservationError('Windows 工作排程操作失敗（代碼 '+str(result.returncode)+'），保留既有安裝',
+                                         {'task_exit_code': result.returncode})
         return result.stdout
 
     def query(self,name):return self.command(['/Query','/TN',name,'/XML'])
@@ -483,6 +515,7 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
     browser_attempted=False
     prior_trust_ledger=(root/'browser-trust-owned.json').exists()
     trust_attempted=False
+    activation_started=None
     def progress(phase):
         current_phase[0]=phase
         print('GUARDDESK_STAGE='+phase,flush=True)
@@ -530,6 +563,7 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
             rename_protected(stages[role],target);switched.append(role)
         if ca:ops.write(root/'company-ca.pem',ca_bytes)
         ops.write(protected,encode(new))
+        activation_started=time.time()
         if browser_trust:
             progress('browser_trust');trust_attempted=True
             ops.invoke(native/'GuardDesk.exe','browser-trust','--config',protected,'--action','apply')
@@ -539,12 +573,32 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
         for path in root.rglob('*'):ops.protect(path)
         progress('register_tasks');started=time.time()
         for role in paths:
-            raw=lifecycle_body(paths[role]/'GuardDesk.exe',protected,role)
-            registered.append(role)
-            ops.register(names[role],raw,root)
-            verify_lifecycle(ops.query(names[role]),paths[role]/'GuardDesk.exe',protected,role)
-            ops.start(names[role])
-            ops.health(root/('native-health.json' if role=='native' else 'broker-health.json'),__version__,paths[role]/'GuardDesk.exe',started)
+            security = install_protection_block(ops, activation_started)
+            if security is not None:
+                raise security
+            executable = paths[role] / 'GuardDesk.exe'
+            operation = 'register'
+            try:
+                raw = lifecycle_body(executable, protected, role)
+                registered.append(role)
+                ops.register(names[role], raw, root)
+                operation = 'verify_registration'
+                verify_lifecycle(ops.query(names[role]), executable, protected, role)
+                operation = 'start'
+                ops.start(names[role])
+                operation = 'confirm_health'
+                health = root / ('native-health.json' if role == 'native' else 'broker-health.json')
+                ops.health(health, __version__, executable, started)
+            except Exception as exc:
+                # Only locally constructed observations may cross the diagnostic pipe.
+                # OS errors and timeout strings can contain paths or command arguments.
+                evidence = dict(exc.evidence) if isinstance(exc, InstallObservationError) else failure_evidence(operation, exc)
+                evidence.update(role=role, operation=operation)
+                message = LIFECYCLE_ROLES[role] + '未能完成' + LIFECYCLE_OPERATIONS[operation]
+                raise InstallObservationError(message, evidence) from exc
+        security = install_protection_block(ops, activation_started)
+        if security is not None:
+            raise security
         if browser:
             progress('browser_policy');browser_attempted=True
             ops.invoke(native/'GuardDesk.exe','browser-policy','--config',protected,'--action','apply')
@@ -564,12 +618,20 @@ def transaction(config,settings,action,source,ops,*,remote_test=False):
                 # transaction; never delete a disabled service or revive old tasks.
                 raise NativeInstallFailure(failed_stage,original,'服務復原保護仍有效；保留目前程式、交易與備份，請 MIS 審查，不自動回復舊版。',
                     [failure_evidence('recovery_hold',held)]) from original
-        if browser_attempted and not prior_browser_ledger and (root/'browser-policy-owned.json').exists():
+        security = install_protection_block(ops, activation_started, original) if activation_started is not None else None
+        if security is not None:
+            errors.append(security.evidence)
+        if security is None and browser_attempted and not prior_browser_ledger and (root/'browser-policy-owned.json').exists():
             try:ops.invoke(native/'GuardDesk.exe','browser-policy','--config',protected,'--action','restore')
             except OSError as exc:errors.append('browser_policy_restore_'+type(exc).__name__)
         for role in reversed(registered):
             try:ops.stop(names[role],paths[role]/'GuardDesk.exe');ops.delete(names[role])
             except OSError as exc:errors.append(failure_evidence('stop_or_delete_'+role,exc))
+        if security is not None:
+            try:progress('security_hold')
+            except OSError as exc:errors.append(failure_evidence('record_security_hold',exc))
+            raise NativeInstallFailure(failed_stage,original,
+                'Windows 防護已阻擋本次安裝；保留身分、交易及備份，等待 MIS 處理。',errors) from original
         if trust_attempted and not prior_trust_ledger and (root/'browser-trust-owned.json').exists():
             try:ops.invoke(native/'GuardDesk.exe','browser-trust','--config',protected,'--action','restore')
             except OSError as exc:errors.append('browser_trust_restore_'+type(exc).__name__)

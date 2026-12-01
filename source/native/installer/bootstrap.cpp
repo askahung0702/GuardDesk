@@ -8,10 +8,12 @@
 #include <softpub.h>
 #include <filesystem>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 #include "cohort.hpp"
 #include "payload.hpp"
+#include "publisher_trust.hpp"
 
 namespace fs = std::filesystem;
 static void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
@@ -30,7 +32,7 @@ static fs::path known_folder(REFKNOWNFOLDERID folder) {
     return value;
 }
 
-static void signed_image(const fs::path& path) {
+static LONG signed_image(const fs::path& path, bool enroll_publisher = false) {
     Handle image(CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     require(image.value != INVALID_HANDLE_VALUE, "open signed image");
@@ -46,31 +48,33 @@ static void signed_image(const fs::path& path) {
     GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     const HWND no_ui = reinterpret_cast<HWND>(INVALID_HANDLE_VALUE);
     LONG status = WinVerifyTrust(no_ui, &action, &data);
-    BYTE digest[32]{};
-    DWORD size = sizeof(digest);
-    auto provider = status == ERROR_SUCCESS ? WTHelperProvDataFromStateData(data.hWVTStateData) : nullptr;
+    const bool acceptable_status = status == ERROR_SUCCESS || (enroll_publisher && status == CERT_E_UNTRUSTEDROOT);
+    auto provider = acceptable_status ? WTHelperProvDataFromStateData(data.hWVTStateData) : nullptr;
     auto signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
     auto cert = signer ? WTHelperGetProvCertFromChain(signer, 0) : nullptr;
-    bool match = cert && cert->pCert && CertGetCertificateContextProperty(cert->pCert,
-        CERT_SHA256_HASH_PROP_ID, digest, &size) && size == sizeof(digest) &&
-        memcmp(digest, publisher_digest, sizeof(digest)) == 0;
+    bool match = cert && publisher_trust::matches(cert->pCert, publisher_digest);
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(no_ui, &action, &data);
     require(match, "release publisher");
+    return status;
 }
 
-static void check_location(const fs::path& directory) {
+static fs::path protected_location(const fs::path& directory, bool embedded) {
     const auto pf = known_folder(FOLDERID_ProgramFiles);
     auto ancestor = directory.root_path();
     remote::check_program_directory(ancestor, true);
     for (const auto& part : directory.relative_path()) {
         ancestor /= part;
-        remote::check_program_directory(ancestor, ancestor == pf || pf.wstring().find(ancestor.wstring() + L"\\") == 0);
+        if (ancestor == pf || pf.wstring().find(ancestor.wstring() + L"\\") == 0) {
+            remote::check_program_directory(ancestor, true);
+        } else {
+            remote::check_setup_directory(ancestor);
+        }
     }
     wchar_t own[32768]{};
     DWORD count = GetModuleFileNameW(nullptr, own, ARRAYSIZE(own));
-    require(count && count < ARRAYSIZE(own) && CompareStringOrdinal(own, -1,
-        (directory / L"GuardDeskSetup.exe").c_str(), -1, TRUE) == CSTR_EQUAL, "bootstrap location");
+    require(count && count < ARRAYSIZE(own) && (embedded || CompareStringOrdinal(own, -1,
+        (directory / L"GuardDeskSetup.exe").c_str(), -1, TRUE) == CSTR_EQUAL), "bootstrap location");
     auto policy = pf / L"GuardDesk Setup" / L"publisher.sha256";
     Handle pin(CreateFileW(policy.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -80,7 +84,55 @@ static void check_location(const fs::path& directory) {
     require(ReadFile(pin.value, bytes, sizeof(bytes), &read, nullptr) && read >= 64 && read <= 66 &&
         (read == 64 || (read == 65 && bytes[64] == '\n') || (read == 66 && bytes[64] == '\r' && bytes[65] == '\n')) &&
         _strnicmp(bytes, publisher_hex, 64) == 0, "publisher policy mismatch");
-    signed_image(own);
+    return own;
+}
+
+static bool local_system() {
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
+    Handle token(raw);
+    DWORD size = 0;
+    GetTokenInformation(token.value, TokenUser, nullptr, 0, &size);
+    if (!size || size > 4096) return false;
+    std::vector<BYTE> user(size);
+    return GetTokenInformation(token.value, TokenUser, user.data(), size, &size) &&
+        IsWellKnownSid(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, WinLocalSystemSid);
+}
+
+static void provision_msi_publisher(const fs::path& directory) {
+    const auto image = protected_location(directory, false);
+    if (signed_image(image, true) == ERROR_SUCCESS) return;
+
+    const auto enrollment = directory / L"enrollment";
+    remote::check_setup_directory(enrollment);
+    const auto public_file = enrollment / L"GuardDesk-Publisher.cer";
+    Handle input(CreateFileW(public_file.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    require(input.value != INVALID_HANDLE_VALUE, "open approved publisher certificate");
+    remote::check_program_file(input.value);
+    BYTE der[16384]{};
+    DWORD read = 0;
+    require(ReadFile(input.value, der, sizeof(der), &read, nullptr) && read && read < sizeof(der),
+        "read approved publisher certificate");
+    const std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> certificate(
+        CertCreateCertificateContext(X509_ASN_ENCODING, der, read), CertFreeCertificateContext);
+    require(certificate && certificate->cbCertEncoded == read &&
+        publisher_trust::approved_self_signed(certificate.get(), publisher_digest), "approved publisher certificate mismatch");
+
+    const HCERTSTORE roots = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG, L"Root");
+    require(roots, "open LocalMachine Root certificate store");
+    try {
+        publisher_trust::add_missing(roots, certificate.get(), [&image] {
+            CertResyncCertificateChainEngine(HCCE_LOCAL_MACHINE);
+            CertResyncCertificateChainEngine(HCCE_CURRENT_USER);
+            signed_image(image);
+        });
+    } catch (...) {
+        CertCloseStore(roots, 0);
+        throw;
+    }
+    CertCloseStore(roots, 0);
 }
 
 struct PrivateSecurity {
@@ -173,6 +225,30 @@ int wmain(int argc, wchar_t** argv) {
     int failure = 64;
     try {
         require(SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != FALSE, "system libraries");
+        if (argc == 2 && std::wstring(argv[1]) == L"endpoint-msi-publisher-prepare") {
+            require(local_system() && std::wstring(release_profile) == L"standard", "MSI publisher preparation identity");
+            failure = 69;
+            const auto directory = known_folder(FOLDERID_ProgramFiles) / L"GuardDesk Setup" / release_profile / release_version;
+            provision_msi_publisher(directory);
+            return 0;
+        }
+        if (argc == 3 && std::wstring(argv[1]) == L"endpoint-msi-domain-prepare") {
+            const std::wstring sid = argv[2];
+            require(local_system() && std::wstring(release_profile) == L"standard" &&
+                sid.size() <= 68 && sid.rfind(L"S-1-5-21-", 0) == 0 &&
+                sid.find_first_not_of(L"0123456789-", 9) == std::wstring::npos, "MSI computer identity");
+            failure = 65;
+            const auto directory = known_folder(FOLDERID_ProgramFiles) / L"GuardDesk Setup" / release_profile / release_version;
+            signed_image(protected_location(directory, true));
+            failure = 66;
+            Stage stage(directory);
+            stage.extract();
+            stage.directory(stage.root / L"temp");
+            failure = 65;
+            stage.verify_images();
+            failure = 67;
+            return static_cast<int>(execute(stage, argc, argv));
+        }
         require(IsUserAnAdmin() && (argc == 8 || argc == 9), "elevated setup arguments");
         const std::wstring config = argv[3], action = argv[5], pipe = argv[7];
         require(std::wstring(argv[1]) == L"endpoint-native-install" && std::wstring(argv[2]) == L"--config" &&
@@ -187,7 +263,7 @@ int wmain(int argc, wchar_t** argv) {
             pipe.find_first_not_of(L"0123456789abcdef", prefix.size()) == std::wstring::npos, "diagnostic pipe");
         failure = 65;
         auto directory = known_folder(FOLDERID_ProgramFiles) / L"GuardDesk Setup" / release_profile / release_version;
-        check_location(directory);
+        signed_image(protected_location(directory, false));
         failure = 66;
         Stage stage(directory);
         stage.extract();

@@ -137,10 +137,20 @@ def delivery(db,job,signals=None):
     return result('updating','等待更新狀態確認')
 
 
+def operator_job(db,jid):
+    return db.execute('''SELECT j.*, EXISTS(SELECT 1 FROM endpoint_purges p WHERE p.device_id=j.device_id) AS retired
+        FROM update_jobs j WHERE j.id=?''',(jid,)).fetchone()
+
+
+def retired_job_response():
+    return {'ok':True,'job_ids':[],'message':'端點已從中心刪除，舊更新工作將隨端點資料清除。'}
+
+
 def notify(db,user,body,signals):
     jid=body.get('job_id')
     if set(body)!={'job_id'} or not isinstance(jid,str) or not re.fullmatch('[0-9a-f]{32}',jid):raise ManagementError(400,'更新工作識別碼不正確')
-    row=db.execute('SELECT * FROM update_jobs WHERE id=?',(jid,)).fetchone()
+    row=operator_job(db,jid)
+    if row and row['retired']:return {**retired_job_response(),'connected_roles':[]}
     if not row or row['status'] not in ('pending','reserved') or row['expires']<=time.time():raise ManagementError(409,'只能通知尚未完成且未過期的更新工作')
     if db.execute("SELECT 1 FROM events WHERE device_id=? AND kind='update.notification_requested' AND received>?",(row['device_id'],time.time()-2)).fetchone():raise ManagementError(429,'剛剛已通知，請稍候查看狀態')
     connected=[r for r in ('native','main') if signals.connected(row['device_id'],r)]
@@ -201,8 +211,9 @@ def create_jobs(db,user,body,store=None):
 
 
 def cancel(db,user,body):
-    jid=body.get('job_id');row=db.execute('SELECT * FROM update_jobs WHERE id=?',(jid,)).fetchone()
+    jid=body.get('job_id');row=operator_job(db,jid)
     if not row:raise ManagementError(404,'找不到更新工作')
+    if row['retired']:return retired_job_response()
     from .updater_maintenance import active
     if active(db,row['device_id']):raise ManagementError(409,'更新器正在安全切換，請等待維護完成')
     if db.execute("SELECT 1 FROM update_status WHERE job_id=? AND state IN ('applying','restarting')",(jid,)).fetchone():raise ManagementError(409,'端點正在切換程式，請等待完成或回復，不強制中斷')

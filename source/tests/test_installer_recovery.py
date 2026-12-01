@@ -116,7 +116,7 @@ class DownloadValidationTest(unittest.TestCase):
     setUp = fixtures.EndpointDownloadTest.setUp
     tearDown = fixtures.EndpointDownloadTest.tearDown
     api = fixtures.EndpointDownloadTest.api
-    def test_download_rejects_incomplete_server_with_actionable_error(self):
+    def test_incomplete_server_program_is_not_used_for_manual_install_download(self):
         from guarddesk.server_setup import create
         created=create(self.root/'setup','guarddesk.test','mis','7',exe=sys.executable)
         (self.root/'Endpoint-Connection.zip').write_bytes(Path(created['connection_bundle']).read_bytes())
@@ -124,7 +124,7 @@ class DownloadValidationTest(unittest.TestCase):
         with patch('guarddesk.endpoint_package.application_directory',return_value=source):
             with self.assertRaises(urllib.error.HTTPError) as denied:self.api('/api/endpoint-package',{})
         self.assertEqual(denied.exception.code,409)
-        self.assertIn('Server',json.loads(denied.exception.read())['error'])
+        self.assertIn('MSI',json.load(denied.exception)['error'])
         self.assertFalse(list(self.root.glob('guarddesk-endpoint-*')))
 
 

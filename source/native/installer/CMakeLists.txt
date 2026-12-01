@@ -8,3 +8,8 @@ target_compile_definitions(GuardDeskSetup PRIVATE UNICODE _UNICODE WIN32_LEAN_AN
 target_compile_options(GuardDeskSetup PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/sdl;/guard:cf;/utf-8>")
 target_link_options(GuardDeskSetup PRIVATE /DYNAMICBASE /NXCOMPAT /guard:cf /DEPENDENTLOADFLAG:0x800)
 target_link_libraries(GuardDeskSetup PRIVATE shell32 ole32 advapi32 wintrust crypt32)
+
+add_executable(GuardDeskPublisherTrustTest EXCLUDE_FROM_ALL publisher_trust_test.cpp)
+target_compile_features(GuardDeskPublisherTrustTest PRIVATE cxx_std_17)
+target_compile_options(GuardDeskPublisherTrustTest PRIVATE /W4 /WX /permissive-)
+target_link_libraries(GuardDeskPublisherTrustTest PRIVATE crypt32)

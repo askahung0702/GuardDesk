@@ -86,6 +86,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password TEXT NOT NULL, role TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, username TEXT NOT NULL, csrf TEXT NOT NULL, expires REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS enrollments (token TEXT PRIMARY KEY, expires REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS msi_enrollments (grant_hash TEXT PRIMARY KEY, version TEXT NOT NULL, expires REAL NOT NULL, device_id TEXT);
+            CREATE TABLE IF NOT EXISTS msi_shared_enrollments (grant_hash TEXT PRIMARY KEY, version TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS msi_shared_claims (token_hash TEXT PRIMARY KEY, grant_hash TEXT NOT NULL REFERENCES msi_shared_enrollments(grant_hash), device_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS deployment_codes(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS deployment_one_active ON deployment_codes(revoked) WHERE revoked=0;
             CREATE TABLE IF NOT EXISTS update_releases(id TEXT PRIMARY KEY,version TEXT NOT NULL,envelope TEXT NOT NULL,created REAL NOT NULL,actor TEXT NOT NULL);
@@ -110,6 +113,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
                 department TEXT NOT NULL, last_seen REAL NOT NULL, policy_version INTEGER NOT NULL DEFAULT 0,
                 revoked INTEGER NOT NULL DEFAULT 0, inventory TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS domain_computers (
+                machine_sid TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE REFERENCES devices(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS policies (version INTEGER PRIMARY KEY, body TEXT NOT NULL, created REAL NOT NULL, actor TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
                 device_id TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT NOT NULL, occurred REAL NOT NULL,

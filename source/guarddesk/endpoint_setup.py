@@ -114,7 +114,31 @@ def session_ready(did,expected_version):
     except (OSError,ValueError):return False
 
 
-def install(connection, root=None, token_provider=None, native_install=None, start_agent=None, *, upgrade_existing=False):
+def confirm_center_online(result):
+    """Observe the service's recent center acknowledgement for this user's logon.
+
+    The installation transaction has already ended. An offline center must
+    never roll back a working service, consume a second enrollment or erase a queue.
+    """
+    from .machine_agent_session import center_heartbeat
+
+    if result.get('scope') != 'machine' or result.get('status') not in ('installed', 'already_installed'):
+        return {**result, 'center_connection': 'unconfirmed'}
+    did = result['device_id']
+    version = result['version']
+    # Ordinary heartbeats are scheduled every 30 seconds. Read only local IPC.
+    deadline = time.monotonic() + 35
+    while (remaining := deadline - time.monotonic()) > 0:
+        if center_heartbeat(did, version, timeout=min(1, remaining)):
+            return {**result, 'center_connection': 'confirmed'}
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
+    return {**result, 'center_connection': 'unconfirmed'}
+
+
+def install(connection, root=None, token_provider=None, native_install=None, start_agent=None, *,
+            upgrade_existing=False, domain_enrollment=False, downloaded_msi=None):
     from .desktop_agent import instance
     if type(upgrade_existing) is not bool:raise ValueError('Invalid upgrade mode')
     if upgrade_existing:
@@ -181,10 +205,12 @@ def install(connection, root=None, token_provider=None, native_install=None, sta
     destination = Path(root or client_root()).absolute()
     with instance(destination / 'endpoint-setup') as acquired:
         if not acquired: raise OSError('端點安裝正在進行，請回到原本的安裝視窗；不要同時執行多份安裝程式。')
-        return _install(connection, destination, token_provider, native_install, start_agent)
+        return _install(connection, destination, token_provider, native_install, start_agent,
+                        domain_enrollment=domain_enrollment, downloaded_msi=downloaded_msi)
 
 
-def _install(connection, root=None, token_provider=None, native_install=None, start_agent=None):
+def _install(connection, root=None, token_provider=None, native_install=None, start_agent=None, *,
+             domain_enrollment=False, downloaded_msi=None):
     if os.name != 'nt': raise OSError('簡易端點安裝只支援 Windows')
     from .windows_privilege import is_admin
     if is_admin(): raise PermissionError('請以實際使用者身分直接雙擊，不要先以管理員執行；原生元件會另顯示 UAC')
@@ -276,8 +302,17 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
     else:
         shutil.copyfile(ca, stored_ca)
         watch = root / 'PilotDocuments'; watch.mkdir(exist_ok=True)
-        code = body.get('deployment_code') or (token_provider or (lambda: getpass.getpass('一次性註冊碼: ')))()
-        enroll(config, url, code, watch, ca=str(stored_ca))
+        if domain_enrollment:
+            from .domain_install import read_identity
+            from .endpoint_transport import private_write
+            identity = read_identity(url)
+            private_write(config, {**identity, 'watch': str(watch), 'ca': str(stored_ca)})
+        elif downloaded_msi is not None:
+            from .download_enrollment import enroll_from_msi
+            enroll_from_msi(config, url, str(stored_ca), watch, downloaded_msi)
+        else:
+            code = body.get('deployment_code') or (token_provider or (lambda: getpass.getpass('一次性註冊碼: ')))()
+            enroll(config, url, code, watch, ca=str(stored_ca))
     state.update(phase='enrolled', app=str(app), version=__version__); save(marker, state)
     settings=json.loads(config.read_text(encoding='utf-8'))
     if settings.get('update_key') and settings['update_key']!=pinned:raise ValueError('更新信任金鑰已變更，請 MIS 核對，未自動更換')
@@ -292,10 +327,11 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
     save(config,settings)
     print('[3/5] 註冊已保存。請 MIS 在 Windows UAC 核對公司簽署的 GuardDeskSetup.exe 與發行者。', flush=True)
     from .usb_install import install as normal_native_install
+    from .remote_trial import enabled
     stopped = False
+    native_started = time.time()
     try:
         (native_install or normal_native_install)(config)
-        from .remote_trial import enabled
         if enabled():print('僅遠端協助測試：不安裝瀏覽器擴充、不啟用日誌收集或自動升級。',flush=True)
         else:print('瀏覽器擴充：'+('企業部署政策已交由瀏覽器套用；需等待擴充實際連線，請 MIS 在中心核對。' if settings.get('browser_deployment') else '發布來源尚未設定；網站上傳收集尚未就緒，請 MIS 設定發布後重跑同一安裝包。'),flush=True)
         state['phase'] = 'native_installed'; save(marker, state)
@@ -312,7 +348,7 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
             remove_autostart_for_config(config)
             state.update(phase='ready',autostart='machine',last_result='completed',last_ready_app=str(app));save(marker,state)
             save(runtime/'installation-diagnostic.json',{'format':1,'version':__version__,'code':'completed','stage':'machine_ready'})
-            return {'status':'installed','scope':'machine','device_id':settings['device_id'],'root':str(root),
+            return {'status':'installed','scope':'machine','device_id':settings['device_id'],'version':__version__,'root':str(root),
                     'autostart':'all_user_sessions','background_agent':'started'}
         print('[4/5] 設定登入啟動，準備一般 Agent。', flush=True)
         settings = json.loads(config.read_text(encoding='utf-8'))
@@ -339,10 +375,21 @@ def _install(connection, root=None, token_provider=None, native_install=None, st
         state['last_result'] = 'incomplete_retry_same_installer'; save(marker, state)
         from .usb_install import diagnostic, InstallError
         report = getattr(exc, 'report', None) or diagnostic(1, str(exc), json.loads(config.read_text(encoding='utf-8')))
+        if native_install is None and not enabled():
+            from .defender_diagnostic import install_failure_observations
+            evidence = install_failure_observations(native_started)
+            report = {**report, 'defender_during_install': evidence}
+            names = {'updater':'更新器', 'native_worker':'USB 主程式'}
+            for event in evidence['events']:
+                action = '隔離' if event['action'] == 'quarantined' else '偵測到'
+                print(f"Windows Defender 在本次安裝期間{action}{names[event['role']]}（事件 {event['event_id']}，紀錄 {event['record_id']}，{event['time_utc']}）。", flush=True)
         log = runtime / 'installation-diagnostic.json'; plain(log)
         save(log, {**report, 'version': __version__})
-        print('尚未完成。可重跑同一個 Setup-Endpoint.cmd，沿用既有身分與待補送資料。\n安裝診斷：' + str(log), flush=True)
-        if stopped and previous_app:
+        instruction = ('Windows 防護已阻擋安裝。既有身分與待補送資料已保留，請 MIS 核對診斷。'
+                       if report.get('code') == 'security_block'
+                       else '尚未完成。可重跑同一個 Setup-Endpoint.cmd，沿用既有身分與待補送資料。')
+        print(instruction + '\n安裝診斷：' + str(log), flush=True)
+        if stopped and previous_app and report.get('code') != 'security_block':
             try: (start_agent or launch)(Path(previous_app), config)
             except (OSError, ValueError): print('舊一般 Agent 尚未恢復，請 MIS 依診斷處理並重試。', flush=True)
         if isinstance(exc, PermissionError): raise PermissionError(str(InstallError(report))) from None

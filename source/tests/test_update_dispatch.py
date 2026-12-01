@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from guarddesk import release_scope, update_dispatch, update_progress, update_retention, updates
+from guarddesk import endpoint_purge, release_scope, update_dispatch, update_progress, update_retention, updates
 from guarddesk.management import ManagementError
 from guarddesk.server import Handler
 from guarddesk.store import Store
@@ -150,6 +150,65 @@ class DispatchTest(unittest.TestCase):
             db.execute('UPDATE update_jobs SET expires=? WHERE id=?',(self.now-1,b))
             self.assertIsNone(self.poll(db,offline)['job'])
             self.assertIsNone(self.poll(db,later)['job'])
+
+    def test_retired_waiting_jobs_are_hidden_and_preserved_for_purge(self):
+        user={**self.user,'role':'admin'}
+        endpoint_name='Owned replacement name'
+        with self.store.connect() as db:
+            rid=self.release(db)
+            older=self.device(db,3)
+            retired=self.device(db,1)
+            replacement=self.device(db,2)
+            for did in (retired,replacement):
+                db.execute('UPDATE devices SET name=? WHERE id=?',(endpoint_name,did))
+            saved=self.confirm(db,update_dispatch.preview(db,user,{'release_id':rid,'device_ids':[retired,replacement]}))
+            retired_job,live_job=saved['job_ids']
+            filters=update_progress.parameters(db,{'q':[endpoint_name],'state':['waiting']},None)
+            stale_preview=update_progress.preview(db,filters)
+            self.assertCountEqual(stale_preview['job_ids'],[retired_job,live_job])
+        with self.store.connect() as db:
+            predecessor=endpoint_purge.retire_request(db,user,{'device_id':older,'confirm_name':'Owned-3',
+                'acknowledge_scope':True,'acknowledge_no_uninstall':True},SimpleNamespace())
+            self.assertEqual(predecessor['state'],'running')
+        with self.store.connect() as db:
+            pending=endpoint_purge.retire_request(db,user,{'device_id':retired,'confirm_name':endpoint_name,
+                'acknowledge_scope':True,'acknowledge_no_uninstall':True},SimpleNamespace())
+            self.assertEqual(pending['state'],'queued')
+
+        signals=[]
+        handler=Handler.__new__(Handler)
+        handler.connection=SimpleNamespace(settimeout=lambda timeout:None)
+        handler.check_host=lambda:None
+        handler.session=lambda db,**kwargs:user
+        handler.server=SimpleNamespace(store=self.store,surface='console',endpoint_source=None,
+            update_signals=SimpleNamespace(notify=signals.extend))
+
+        def post(path,body):
+            response=[]
+            handler.path='/api/updates/'+path
+            handler.body=lambda:body
+            handler.send=lambda status,result,*args:response.append((status,result))
+            handler.handle_request('POST')
+            self.assertEqual(response[0][0],200,response)
+            return response[0][1]
+
+        with self.store.connect() as db:
+            page=update_progress.page(db,filters)
+            self.assertEqual((page['progress']['total'],page['progress']['cancel_waiting_total']),(1,1))
+            self.assertEqual([row['id'] for row in page['jobs']],[live_job])
+            self.assertEqual(update_progress.preview(db,filters)['job_ids'],[live_job])
+        for action in ('cancel','notify'):
+            result=post(action,{'job_id':retired_job})
+            self.assertIn('端點已從中心刪除',result['message'])
+        self.assertEqual(signals,[])
+        self.assertEqual(post('cancel-waiting',{'job_ids':stale_preview['job_ids'],'confirm':'cancel_waiting'}),
+                         {'ok':True,'job_ids':[live_job],'cancelled':1,'skipped':1})
+        self.assertEqual(signals,[replacement])
+        with self.store.connect() as db:
+            states=dict(db.execute('SELECT id,status FROM update_jobs'))
+            self.assertEqual(states,{retired_job:'reserved',live_job:'cancelled'})
+            events=list(db.execute("SELECT device_id FROM events WHERE kind='update.cancelled'"))
+            self.assertEqual([event['device_id'] for event in events],[replacement])
 
     def test_switch_result_received_after_expiry_does_not_restart_or_reopen_job(self):
         from guarddesk import custom_settings,remote,software,removal

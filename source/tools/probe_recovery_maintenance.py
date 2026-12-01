@@ -1,4 +1,4 @@
-"""Actual new/111 PYZ service adapters with owned Win32 configuration buffers.
+"""Compare the candidate and accepted baseline service adapters with owned Win32 buffers.
 
 Never creates, starts, stops or changes a real service or management center.
 """
@@ -39,7 +39,7 @@ def rejected(call):
     except PermissionError:return
     raise AssertionError('Unsafe configuration accepted')
 
-def cases(new,legacy=None):
+def cases(new):
     expected={'kind':'remote-service-v1','device_id':DID,'binary':BINARY};checks=[]
     auto=fixture(new,2);assert auto.read(1)==expected;checks.append('new_auto_contract_unchanged')
     disabled=fixture(new,4);assert disabled.query()==expected
@@ -62,17 +62,35 @@ def cases(new,legacy=None):
     foreign=fixture(new,2)
     rejected(lambda:foreign.disable_for_recovery({**expected,'device_id':'b'*24}));assert not foreign.api.mutations
     checks.append('immediate_fence_refuses_foreign_identity_before_mutation')
-    if legacy is not None:
-        old_auto=fixture(legacy,2);assert old_auto.read(1)==expected
-        checks.append('actual111_auto_still_allowed')
-        for action in ('start','stop','delete'):
-            old=fixture(legacy,4);rejected(lambda:old.action(expected,action));assert not old.api.mutations
-            checks.append('actual111_disabled_'+action+'_refused_before_mutation')
     return checks
 
 def frozen_module(exe,name):
     archive=CArchiveReader(str(exe));pyz=archive.open_embedded_archive(next(n for n in archive.toc if n.startswith('PYZ')))
     code=pyz.extract('guarddesk.remote_service');module=types.ModuleType(name);module.__package__='guarddesk';exec(code,module.__dict__);return module
+
+
+def baseline_adapter(package, scratch, *, version, revision, sha256):
+    """Inspect the exact sealed ZIP. Never launch the previous executable."""
+    with package.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != sha256:
+            raise ValueError('Accepted baseline package SHA-256 differs')
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as archive:
+            info = archive.getinfo('BUILD-INFO.json')
+            if info.file_size > 65536:
+                raise ValueError('Accepted baseline build metadata exceeds size limit')
+            metadata = json.loads(archive.read(info))
+            if (metadata.get('version'), metadata.get('packaging_revision')) != (version, revision):
+                raise ValueError('Accepted baseline package version or revision differs')
+            member = archive.getinfo('GuardDesk/GuardDesk.exe')
+            if not 0 < member.file_size < 64 * 1024 * 1024:
+                raise ValueError('Accepted baseline executable size is invalid')
+            payload = archive.read(member)
+    with tempfile.TemporaryDirectory(prefix='baseline-owned-', dir=scratch) as folder:
+        executable = Path(folder) / 'GuardDesk.exe'
+        executable.write_bytes(payload)
+        module = frozen_module(executable, 'owned_baseline_service')
+    return module, hashlib.sha256(payload).hexdigest()
 
 from tools.offline_build_guard import guarded_main
 
@@ -80,6 +98,8 @@ from tools.offline_build_guard import guarded_main
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--product',type=Path,required=True)
     parser.add_argument('--baseline-package',type=Path,required=True);parser.add_argument('--baseline-sha256',required=True)
+    parser.add_argument('--baseline-version',required=True)
+    parser.add_argument('--baseline-revision',required=True)
     parser.add_argument('--report',type=Path,required=True);args=parser.parse_args()
     report=args.report.resolve();product=args.product.resolve(strict=True)
     workspace=Path(__file__).resolve().parents[3]
@@ -87,17 +107,13 @@ def main():
         raise ValueError('Owned runtime evidence required')
     def digest(path):
         with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
-    assert digest(args.baseline_package)==args.baseline_sha256
     result={'passed':False,'SCM_tested':False,'SYSTEM_tested':False,'local_center_started':False,'installed_Agent_changed':False}
     try:
         new=frozen_module(product/'GuardDesk.exe','owned_new_service')
-        with tempfile.TemporaryDirectory(prefix='old111-owned-',dir=report.parent) as folder:
-            old_exe=Path(folder)/'GuardDesk.exe'
-            with zipfile.ZipFile(args.baseline_package) as archive:
-                member=archive.getinfo('GuardDesk/GuardDesk.exe');assert member.file_size<64*1024*1024
-                old_exe.write_bytes(archive.read(member))
-            legacy=frozen_module(old_exe,'owned_actual111_service')
-            result['cases']=cases(new,legacy);result['old111_exe_sha256']=digest(old_exe)
+        baseline, baseline_exe_hash = baseline_adapter(args.baseline_package, report.parent, version=args.baseline_version,
+                                                        revision=args.baseline_revision, sha256=args.baseline_sha256)
+        result['cases'] = {'candidate':cases(new), 'baseline':cases(baseline)}
+        result['baseline_exe_sha256'] = baseline_exe_hash
         service=product/'_internal/GuardDeskService.exe'
         for command in ('--component-info','--recovery-help'):
             value=subprocess.run([str(service),command],capture_output=True,check=True,timeout=10)
@@ -105,8 +121,9 @@ def main():
             if command=='--component-info':assert body['recovery_maintenance']==1 and body['rollback_guard']=='service-disabled-v1'
             else:assert body['admin_required'] and body['stopped_required_for_reset'] and not body['automatic_start']
         result.update(passed=True,actual_service_sha256=digest(service),new_exe_sha256=digest(product/'GuardDesk.exe'),
+                      baseline_version=args.baseline_version,baseline_revision=args.baseline_revision,
                       baseline_package_sha256=args.baseline_sha256,
-                      guard_limit='Owned API buffers demonstrate actual111 rejects Disabled; actual SCM disable/readback and cross-account operation remain external acceptance.')
+                      guard_limit='Owned API buffers check both adapters; actual SCM and cross-account operation remain external acceptance.')
     except Exception as error:result['failure']={'type':type(error).__name__,'message':str(error)}
     report.write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8');print(json.dumps(result));raise SystemExit(not result['passed'])
 

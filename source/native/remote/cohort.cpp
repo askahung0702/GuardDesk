@@ -13,7 +13,7 @@ bool trusted(PSID sid,bool os_parent=false){LPWSTR text=nullptr;if(!sid || !Conv
     const std::wstring value(text);LocalFree(text);return value==L"S-1-5-18" || value==L"S-1-5-32-544" ||
         (os_parent && value==L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
 }
-void protection(HANDLE file,bool os_parent){
+void protection(HANDLE file,bool os_parent,bool setup_directory=false){
     FILE_ATTRIBUTE_TAG_INFO tag{};require(GetFileInformationByHandleEx(file,FileAttributeTagInfo,&tag,sizeof(tag)) && !(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),"cohort_reparse");
     PSID owner=nullptr;PACL dacl=nullptr;PSECURITY_DESCRIPTOR descriptor=nullptr;
     require(GetSecurityInfo(file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&owner,nullptr,&dacl,nullptr,&descriptor)==ERROR_SUCCESS,"cohort_security_query");
@@ -26,19 +26,20 @@ void protection(HANDLE file,bool os_parent){
         if(!os_parent)writes|=FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES;
         for(DWORD i=0;i<dacl->AceCount;++i){void* raw=nullptr;require(GetAce(dacl,i,&raw)!=FALSE,"cohort_ace");auto* header=static_cast<ACE_HEADER*>(raw);
             if(header->AceFlags&INHERIT_ONLY_ACE)continue;
-            if(header->AceType==ACCESS_ALLOWED_ACE_TYPE){auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);require(!(ace->Mask&writes) || trusted(&ace->SidStart,os_parent),"cohort_untrusted_write");}
+            if(header->AceType==ACCESS_ALLOWED_ACE_TYPE){auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);require(!(ace->Mask&writes) || trusted(&ace->SidStart,os_parent || setup_directory),"cohort_untrusted_write");}
             else require(header->AceType==ACCESS_DENIED_ACE_TYPE,"cohort_unknown_ace");
         }
     }catch(...){LocalFree(descriptor);throw;}
     LocalFree(descriptor);
 }
-void inspect_directory(const std::filesystem::path& path,bool os_parent){
+void inspect_directory(const std::filesystem::path& path,bool os_parent,bool setup_directory=false){
     HANDLE file=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     require(file!=INVALID_HANDLE_VALUE,"cohort_parent_open");
-    try{protection(file,os_parent);}catch(...){CloseHandle(file);throw;}CloseHandle(file);
+    try{protection(file,os_parent,setup_directory);}catch(...){CloseHandle(file);throw;}CloseHandle(file);
 }
 }
 void check_program_directory(const std::wstring& path,bool os_parent){inspect_directory(path,os_parent);}
+void check_setup_directory(const std::wstring& path){inspect_directory(path,false,true);}
 void check_program_file(HANDLE file){protection(file,false);}
 CohortPaths installed_cohort(){
     PWSTR path=nullptr;require(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,KF_FLAG_DEFAULT,nullptr,&path)),"cohort_program_files");

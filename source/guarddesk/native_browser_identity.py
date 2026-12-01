@@ -98,8 +98,8 @@ def protected_browser_image(path):
     try:
         for entry in (candidate, *candidate.parents):
             validate_descriptor(entry, *security.descriptor(entry), trusted, ancestor=entry != candidate)
-    except OSError:
-        raise IdentityError('image_permissions_untrusted') from None
+    except OSError as exc:
+        raise IdentityError('image_permissions_untrusted', native_code=getattr(exc, 'winerror', None)) from None
 
 
 def signed_publisher(path, *, certificate_sha256=False):

@@ -1,10 +1,8 @@
 """Isolated packages/identities. UAC, HKCU Run and production launch are mocked."""
 import hashlib
 import http.cookiejar
-import io
 import json
 import tempfile
-import time
 import sys
 import unittest
 import urllib.error
@@ -163,34 +161,24 @@ class EndpointDownloadTest(unittest.TestCase):
     tearDown = test_system.SystemTest.tearDown
     api = test_system.SystemTest.api
 
-    def test_admin_download_has_no_private_keys_and_denies_auditor(self):
-        created=create(self.root/'setup','guarddesk.test','mis','7',exe=sys.executable)
-        (self.root/'Endpoint-Connection.zip').write_bytes(Path(created['connection_bundle']).read_bytes())
-        source=program(self.root/'program')
-        with patch('guarddesk.endpoint_package.application_directory',return_value=source):
-            raw=self.api('/api/endpoint-package',{})
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            self.assertIn('GuardDesk/GuardDeskAgent.exe',z.namelist())
-            self.assertNotIn(b'PRIVATE KEY',b''.join(z.read(n) for n in z.namelist()))
-        # The final HTTP byte reaches the client before the worker's finally block.
-        deadline=time.monotonic()+3
-        while list(self.root.glob('guarddesk-endpoint-*')) and time.monotonic()<deadline:time.sleep(.02)
-        self.assertEqual(list(self.root.glob('guarddesk-endpoint-*')),[])
-        with self.store.connect() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='admin.endpoint_package'").fetchone()[0],1)
+    def test_download_denies_auditor_and_anonymous(self):
         reader=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-        self.api('/api/login',{'username':'reader','password':self.password},client=reader)
-        with self.assertRaises(urllib.error.HTTPError) as denied: self.api('/api/endpoint-package',{},client=reader)
+        session=self.api('/api/login',{'username':'reader','password':self.password},client=reader)
+        with patch.object(self,'csrf',session['csrf']), self.assertRaises(urllib.error.HTTPError) as denied:
+            self.api('/api/endpoint-package',{},client=reader)
         self.assertEqual(denied.exception.code,403)
         with self.assertRaises(urllib.error.HTTPError) as anonymous:
             self.api('/api/endpoint-package',{},client=urllib.request.build_opener(urllib.request.ProxyHandler({})))
         self.assertEqual(anonymous.exception.code,401)
 
-    def test_failed_build_cleans_private_temporary_folder_and_unlocks(self):
-        (self.root/'Endpoint-Connection.zip').write_bytes(b'broken')
-        source=program(self.root/'program')
-        with patch('guarddesk.endpoint_package.application_directory',return_value=source):
-            with self.assertRaises(urllib.error.HTTPError): self.api('/api/endpoint-package',{})
+    def test_missing_msi_does_not_create_a_package_or_bootstrap_code(self):
+        self.assertFalse(self.api('/api/deployment')['created'])
+        with patch('guarddesk.endpoint_package.build',side_effect=AssertionError('unexpected ZIP build')):
+            with self.assertRaises(urllib.error.HTTPError) as unavailable:
+                self.api('/api/endpoint-package',{})
+        self.assertEqual(unavailable.exception.code,409)
+        self.assertIn('MSI',json.load(unavailable.exception)['error'])
+        self.assertFalse(self.api('/api/deployment')['created'])
         self.assertEqual(list(self.root.glob('guarddesk-endpoint-*')),[])
         self.assertTrue(self.server.package_lock.acquire(blocking=False))
         self.server.package_lock.release()

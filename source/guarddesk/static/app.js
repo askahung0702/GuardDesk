@@ -14,7 +14,7 @@ const labels = {overview:'安全總覽',devices:'端點裝置',policy:'安全策
 const kinds = {'device.enrolled':'端點完成註冊','device.hostname_changed':'端點電腦名稱變更','device.revoked':'端點已撤銷','device.heartbeat_mode':'端點心跳模式切換','policy.published':'安全策略已發布','policy.applied':'端點回報策略版本','admin.login':'管理員登入','enrollment.created':'建立端點註冊碼','file.created':'發現新檔案','file.modified':'檔案內容或屬性變更（歷史）','file.deleted':'檔案已刪除','agent.started':'Agent 啟動','agent.scan_partial':'檔案掃描未完整','export.requested':'受控外發已提出','export.completed':'受控外發已完成','export.blocked':'策略已阻擋受控外發','export.failed':'受控外發寫入失敗'};
 Object.assign(kinds,{'file.copy_candidate':'可能複製（讀寫關聯）','file.opened':'檔案存取（程序開啟／讀取）','file.open_requested':'檔案開啟請求','file.delete_requested':'檔案刪除請求','file.rename_from':'檔案重新命名前','file.rename_to':'檔案重新命名後','web.navigation':'網站瀏覽紀錄','network.upload':'網站傳出流量','network.proxy_error':'網站代理錯誤','agent.controls_status':'端點控制套用狀態','agent.audit_gap':'檔案稽核缺漏警示','agent.audit_unavailable':'Windows 稽核無法讀取','agent.audit_watch_failed':'原生目錄監看失敗','agent.audit_unresolved_delete':'無法還原刪除檔名'});
 let user, state, events = {items:[],total:0}, page = 'overview', offset = 0, search = '', severity = '', busy = false, toastTimer;
-const date = t => new Date(t * 1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false});
+const date = t => t ? new Date(t * 1000).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false}) : '尚未回報';
 const relative = t => { const seconds = Math.max(0,Math.floor(Date.now()/1000-t)); return seconds<60 ? '剛剛' : seconds<3600 ? `${Math.floor(seconds/60)} 分鐘前` : seconds<86400 ? `${Math.floor(seconds/3600)} 小時前` : date(t); };
 const availability = d => d.revoked || d.status==='revoked' ? 'revoked' : (d.availability || d.status);
 function status(d, showActionTime=false) {
@@ -45,13 +45,52 @@ async function api(path, body, signal) {
 function showLogin() { refreshController?.abort();if(typeof auditExportController!=='undefined')auditExportController?.abort();queryAutoPaused=false;auditQueryFailed=false;search='';state=null;events={items:[],total:null,query_pending:true};refreshSerial++;busy=false;refreshAgain=false;renderedPage='';if(typeof auditSort!=='undefined'){auditSort='occurred';auditSortDirection='desc';}if(typeof auditReportDevice!=='undefined'){auditReportDevice=null;auditPerson=null;auditEndExclusive=false;} user=null; $('#shell').hidden=true; $('#login').hidden=false; $('#workspace').replaceChildren(); if(typeof archiveData!=='undefined')archiveData=null; if(typeof reportData!=='undefined')reportData=null; }
 function showShell() { applyDefaultQueryDates(true); document.querySelectorAll('nav [data-page]').forEach(b=>b.hidden=(user.role==='support'&&b.dataset.page!=='remote')||(['updates','archives','mail','software'].includes(b.dataset.page)&&user.role!=='admin')); if(user.role==='support')page='remote'; else if(user.role!=='admin'&&['updates','archives','mail','software'].includes(page))page='overview'; $('#login').hidden=true; $('#shell').hidden=false; $('#user-name').textContent=user.username; $('#user-role').textContent=user.role==='admin'?'管理員':user.role==='support'?'遠端支援人員':'稽核員 · 唯讀'; }
 function heading(eyebrow,title,description,action='') { return `<div class="page-heading"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1><p>${description}</p></div>${action}</div>`; }
-function enrollButton() { return user.role==='admin'?'<div class="actions"><button class="primary" data-action="endpoint-package">下載端點安裝包</button><button class="secondary" data-action="deployment-settings">部署碼管理</button></div>':''; }
-async function deploymentDialog(){const d=await api('/api/deployment');dialog('共用部署碼管理',`<p>安裝包已包含 Server 位址及共用部署碼。新端點解壓後雙擊 <code>Setup-Endpoint.cmd</code>，自動註冊，由 MIS 核准 Windows UAC 即接續安裝，不必輸入註冊碼或 IP。</p><p class="help">同一部署碼可供多台註冊；每台取得獨立端點憑證。安裝包具有新增端點的權限，只交內部授權人員保管。Chrome／Edge 擴充仍須另行部署。</p><div class="notice">${d.active?'狀態：已啟用':d.created?'狀態：已停用，請重新產生後下載新版安裝包':'狀態：尚未建立；首次下載會自動建立'}${d.code?`<br>部署版本：${esc(d.code.id)}<br>此版本註冊台數：${d.code.uses}`:''}</div><p>停用或更換後，舊安裝包不能再註冊新端點；已註冊端點不受影響。更換後請重新下載並發放安裝包。</p><div class="actions"><button class="secondary" data-action="deployment-confirm" data-kind="rotate">更換／產生部署碼</button><button class="danger" data-action="deployment-confirm" data-kind="revoke" ${d.active?'':'disabled'}>停用部署碼</button></div>`);}
+function remoteTrialPackage() { return state?.endpoint_package_format === 'remote_trial_zip'; }
+function enrollButton() {
+  const label = remoteTrialPackage() ? '下載遠端測試安裝包（ZIP）' : '下載 Agent 安裝檔（MSI）';
+  return user.role === 'admin' ? `<div class="actions"><button class="primary" data-action="endpoint-package">${label}</button><button class="secondary" data-action="deployment-settings">部署碼管理</button></div>` : '';
+}
+async function deploymentDialog() {
+  const d = await api('/api/deployment');
+  const trial = remoteTrialPackage();
+  const instructions = trial
+    ? '遠端測試 ZIP 包含中心位址及部署碼。請在測試端點解壓後執行 <code>Setup-Endpoint.cmd</code>。更換部署碼後須重新下載測試包。'
+    : '請從中心下載公司簽署的 Agent MSI。共用 MSI 授權啟用後，同一份安裝檔可交給多台獲准納管的電腦使用。';
+  const statusText = d.active ? '已啟用' : d.created ? '已停用' : '尚未建立';
+  const msiStatus = d.msi?.active ? '已啟用' : d.msi?.issued ? '已停用' : '尚未下載';
+  const msi = trial ? '' : `<p>共用 MSI 授權：${msiStatus}</p><div class="actions"><button class="danger" data-action="deployment-confirm" data-kind="revoke-msi" ${d.msi?.active ? '' : 'disabled'}>停用 MSI 安裝授權</button></div>`;
+  dialog('安裝授權管理', `<p>${instructions}</p>${msi}<p>共用部署碼：${statusText}${d.code ? `<br>部署版本：${esc(d.code.id)}<br>此版本註冊台數：${esc(d.code.uses)}` : ''}</p><div class="actions"><button class="secondary" data-action="deployment-confirm" data-kind="rotate">更換／產生部署碼</button><button class="danger" data-action="deployment-confirm" data-kind="revoke" ${d.active ? '' : 'disabled'}>停用部署碼</button></div>`);
+}
+async function downloadEndpointPackage() {
+  const trial = remoteTrialPackage();
+  toast(trial ? '正在準備遠端測試 ZIP…' : '正在取得 Agent MSI…');
+  const response = await fetch('/api/endpoint-package', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': user.csrf}, body: '{}'
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new Error(detail?.error || `安裝檔下載失敗（HTTP ${response.status}）`);
+  }
+  const expectedType = trial ? 'application/zip' : 'application/x-msi';
+  const filenamePattern = trial ? /^attachment;\s*filename="(GuardDesk-Endpoint-\d+\.\d+\.\d+\.zip)"$/i
+                                : /^attachment;\s*filename="(GuardDesk-Agent-\d+\.\d+\.\d+-x64\.msi)"$/i;
+  const filename = filenamePattern.exec(response.headers.get('Content-Disposition') || '')?.[1];
+  const type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (!filename || type !== expectedType) throw new Error(`中心回傳的安裝檔格式不符，預期為 ${trial ? '遠端測試 ZIP' : 'Agent MSI'}。`);
+  const url = URL.createObjectURL(await response.blob());
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  toast(trial ? '遠端測試 ZIP 已開始下載，請解壓後執行 Setup-Endpoint.cmd。' : 'Agent MSI 已開始下載。請在要安裝的 Windows 電腦開啟此檔。');
+}
 function card(title,subtitle,body,action='') { return `<section class="card"><div class="card-heading"><div><h2>${title}</h2>${subtitle?`<p>${subtitle}</p>`:''}</div>${action}</div>${body}</section>`; }
 function empty(title,text) { return `<div class="empty"><strong>${title}</strong>${text}</div>`; }
 function deviceTable(devices, compact=false) {
-  if (!devices.length) return empty('尚未註冊端點','下載端點安裝包，交給同事解壓並執行 Setup-Endpoint.cmd。');
-  return `<div class="table-wrap"><table><thead><tr><th>端點名稱</th><th>狀態</th><th>策略版本</th>${compact?'':'<th>最後心跳</th>'}<th></th></tr></thead><tbody>${devices.map(d=>`<tr><td><strong>${esc(d.name)}</strong></td><td>${status(d,true)}</td><td><span class="badge ${d.policy_received?'good':'warning'}">v${d.policy_version}</span><small>${d.policy_received?'已接收':'待接收 v'+(d.expected_version||state.generation)}</small></td>${compact?'':`<td>${esc(relative(d.last_seen))}<small>${date(d.last_seen)}</small></td>`}<td><button class="text-button" data-action="device" data-id="${esc(d.id)}">查看 →</button></td></tr>`).join('')}</tbody></table></div>`;
+  if (!devices.length) return empty('尚未註冊端點', remoteTrialPackage() ? '請在測試端點解壓遠端測試 ZIP，執行 Setup-Endpoint.cmd。' : '請在 Windows 端點執行 Agent MSI 並完成註冊。');
+  return `<div class="table-wrap"><table><thead><tr><th>端點名稱</th><th>狀態</th><th>策略版本</th>${compact?'':'<th>最後心跳</th>'}<th></th></tr></thead><tbody>${devices.map(d=>`<tr><td><strong>${esc(d.name)}</strong></td><td>${status(d,true)}</td><td><span class="badge ${d.policy_received?'good':'warning'}">v${d.policy_version}</span><small>${d.policy_received?'已接收':'待接收 v'+(d.expected_version||state.generation)}</small></td>${compact?'':`<td>${esc(relative(d.last_seen))}${d.last_seen?`<small>${date(d.last_seen)}</small>`:''}</td>`}<td><button class="text-button" data-action="device" data-id="${esc(d.id)}">查看 →</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function timeline(items) {
   if (!items.length) return empty('尚無事件','Agent 連線後，檔案活動會顯示在這裡。');
@@ -279,10 +318,20 @@ document.addEventListener('click', async event=>{
     if(action==='rule-add'){$('#upload-rules').insertAdjacentHTML('beforeend',uploadRow());return;}
     if(action==='rule-remove'){b.closest('tr').remove();return;}
     if(action==='go'){if(b.dataset.page==='audit'&&auditQueryFailed){search='';auditSort='occurred';auditSortDirection='desc';queryAutoPaused=false;auditQueryFailed=false;}page=b.dataset.page;offset=0;await refresh();}
-    if(action==='endpoint-package') {b.disabled=true;toast('正在製作端點安裝包，請稍候');const response=await fetch('/api/endpoint-package',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':user.csrf},body:'{}'});if(!response.ok){const value=await response.json();throw new Error(value.error||'安裝包下載失敗');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=(response.headers.get('Content-Disposition')||'').match(/GuardDesk-Endpoint-[0-9.]+\.zip/)?.[0]||'GuardDesk-Endpoint.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('已下載端點安裝包；解壓後執行 Setup-Endpoint.cmd');}
+    if(action==='endpoint-package') {b.disabled=true;await downloadEndpointPackage();}
     if(action==='deployment-settings'){await deploymentDialog();}
-    if(action==='deployment-confirm'){const kind=b.dataset.kind;dialog(kind==='rotate'?'確認更換共用部署碼':'確認停用共用部署碼',`<p>舊安裝包將無法再註冊新端點，已註冊端點維持運作。${kind==='rotate'?'完成後請下載並發放新版安裝包。':'需要新增端點時，先重新產生部署碼。'}</p><button class="danger" data-action="deployment-apply" data-kind="${kind}">確認${kind==='rotate'?'更換':'停用'}</button>`);}
-    if(action==='deployment-apply'){const kind=b.dataset.kind;await api('/api/deployment/'+kind,{confirm:kind});await deploymentDialog();toast(kind==='rotate'?'已更換部署碼，請重新下載安裝包':'已停用部署碼；已註冊端點不受影響');}
+    if(action==='deployment-confirm'){
+      const kind=b.dataset.kind;
+      const verb=kind==='rotate'?'更換':'停用';
+      const subject=kind==='revoke-msi'?'共用 MSI 安裝授權':'共用部署碼';
+      dialog(`確認${verb}${subject}`,`<p>舊授權將無法再註冊新端點。已註冊端點會繼續運作。</p><button class="danger" data-action="deployment-apply" data-kind="${kind}">確認${verb}</button>`);
+    }
+    if(action==='deployment-apply'){
+      const kind=b.dataset.kind;
+      await api('/api/deployment/'+kind,{confirm:kind});
+      await deploymentDialog();
+      toast(kind==='revoke-msi'?'已停用 MSI 安裝授權':kind==='rotate'?'已更換部署碼':'已停用部署碼');
+    }
     if(action==='device') {await showDeviceDetail(b.dataset.id);}
     if(action==='confirm-revoke') {dialog('確認撤銷端點憑證','<p>此端點將無法連線管理中心與使用受控外發。重新納管需要新的註冊碼與設定檔。</p>'+`<button class="danger" data-action="revoke" data-id="${esc(b.dataset.id)}">確認撤銷</button>`);}
     if(action==='revoke') {await api('/api/devices/revoke',{device_id:b.dataset.id});$('#dialog').close();toast('端點憑證已撤銷');await refresh();}

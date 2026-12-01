@@ -43,10 +43,91 @@ class HeartbeatModeTest(unittest.TestCase):
     def toggle(self,db,enabled,revision):
         return self.route(db,'/api/devices/heartbeat-mode',{'device_id':self.did,'enabled':enabled,'revision':revision})
 
+    def test_enrollment_is_not_a_heartbeat(self):
+        with self.store.connect() as db:
+            code = self.route(db, '/api/enrollments', {})['token']
+            enrollment = self.route(db, '/api/agent/enroll', {'token': code, 'name': 'NEW-PC', 'department': 'IT'})
+            did = enrollment['device_id']
+            self.handler.headers['Authorization'] = 'Bearer ' + enrollment['token']
+
+            def detail():
+                self.handler.path = '/api/device-detail?device_id=' + did
+                return self.handler.route(db, 'GET', '/api/device-detail', {})[0]['device']
+
+            fresh = detail()
+            self.assertGreater(fresh['enrolled_at'], 0)
+            self.assertEqual((fresh['last_seen'], fresh['last_contact'], fresh['availability']), (0, 0, 'offline'))
+            self.route(db, '/api/agent/native-usb-policy', {})
+            component_only = detail()
+            self.assertEqual((component_only['last_seen'], component_only['availability']), (0, 'partial'))
+            self.assertGreater(component_only['last_contact'], 0)
+            self.route(db, '/api/agent/heartbeat', {'inventory': {'hostname': 'NEW-PC'}})
+            active = detail()
+            self.assertGreaterEqual(active['last_seen'], fresh['enrolled_at'])
+            self.assertEqual((active['status'], active['availability']), ('online', 'online'))
+            self.route(db, '/api/devices/revoke', {'device_id': did})
+            with self.assertRaises(APIError):
+                self.route(db, '/api/agent/heartbeat', {})
+            self.assertEqual(detail()['availability'], 'revoked')
+
     def test_console_actions_and_click(self):
         node=shutil.which('node')
         self.assertIsNotNone(node)
         subprocess.run([node,str(Path(__file__).with_suffix('.cjs'))],check=True,timeout=20)
+
+    def test_setup_confirmed_only_after_new_enrollment_sends_ordinary_heartbeat(self):
+        from guarddesk import __version__, endpoint_setup
+        from guarddesk.endpoint_transport import enroll
+        from guarddesk.machine_agent import HEARTBEAT_STATUS, Router
+
+        center = 'https://center.example.test'
+        watch = self.root / 'watch'
+        watch.mkdir()
+        config = self.root / 'user' / 'config.json'
+        with self.store.connect() as db:
+            code = self.route(db, '/api/enrollments', {})['token']
+
+        calls = []
+        def send(server, path, body, token=None, ca=None, **kwargs):
+            self.assertEqual(server, center)
+            calls.append(path)
+            self.handler.headers = {'Authorization': 'Bearer ' + token} if token else {}
+            with self.store.connect() as db:
+                return self.route(db, path, body)
+
+        with patch('guarddesk.endpoint_transport.request', side_effect=send):
+            did = enroll(config, center, code, watch, name='OFFLINE-FIXTURE')
+        original = config.read_bytes()
+        service = Agent(config)
+        service._opener = object()  # Only the wire transport is replaced.
+        session = {'sid': 'S-1-5-21-100', 'logon': 5, 'account': 'EXAMPLE\\Test'}
+        router = Router(service, lambda: {2: session})
+        setup_result = {'scope': 'machine', 'status': 'installed', 'version': __version__, 'device_id': did}
+        elapsed = 0
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if calls == ['/api/agent/enroll']:
+                with self.store.connect() as db:
+                    self.assertEqual(db.execute('SELECT last_seen FROM devices WHERE id=?', (did,)).fetchone()[0], 0)
+                router.dispatch({'path': '/api/agent/heartbeat', 'body': {'inventory': {'agent_version': __version__}}},
+                                {**session, 'session': 2})
+
+        def read_receipt(path, body, timeout):
+            self.assertEqual((path, body), (HEARTBEAT_STATUS, {}))
+            return router.session_heartbeat_status(2, session['sid'])
+
+        with (patch('guarddesk.machine_agent_windows.request', side_effect=read_receipt),
+              patch('guarddesk.agent.request', side_effect=send),
+              patch('guarddesk.machine_agent.socket.gethostname', return_value='OFFLINE-FIXTURE'),
+              patch.object(endpoint_setup, 'time', SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))):
+            self.assertEqual(endpoint_setup.confirm_center_online(setup_result)['center_connection'], 'confirmed')
+        self.assertGreater(elapsed, 0)
+        self.assertEqual(calls, ['/api/agent/enroll', '/api/agent/heartbeat'])
+        self.assertEqual(config.read_bytes(), original)
+        with self.store.connect() as db:
+            self.assertGreater(db.execute('SELECT last_seen FROM devices WHERE id=?', (did,)).fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT used FROM enrollments WHERE token=?', (digest(code),)).fetchone()[0], 1)
 
     def test_software_inventory_sent_once_and_refreshed_on_center_mismatch(self):
         from guarddesk.serialization import canonical

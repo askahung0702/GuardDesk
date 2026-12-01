@@ -5,6 +5,7 @@ Ancestors may allow creating unrelated subdirectories; they must not allow
 replacing an existing protected descendant. The source itself stays private.
 """
 import ctypes
+from contextlib import contextmanager
 from pathlib import Path
 from . import update_packages as packages
 
@@ -53,28 +54,45 @@ class WindowsSecurity:
             return self.sid(ctypes.cast(buffer,ctypes.POINTER(w.LPVOID))[0])
         finally:self.kernel.CloseHandle(token)
 
-    def descriptor(self,path):
+    @contextmanager
+    def acl(self, path, *, handle=None):
         w=self.w;owner=w.LPVOID();acl=w.LPVOID();descriptor=w.LPVOID()
-        class Info(ctypes.Structure):_fields_=[('count',w.DWORD),('used',w.DWORD),('free',w.DWORD)]
         try:
-            code=self.adv.GetNamedSecurityInfoW(str(path),1,5,ctypes.byref(owner),None,ctypes.byref(acl),None,ctypes.byref(descriptor))
+            if handle is None:
+                get_security=self.adv.GetNamedSecurityInfoW
+                target=str(path)
+            else:
+                get_security=self.adv.GetSecurityInfo
+                get_security.argtypes=[w.HANDLE,*self.adv.GetNamedSecurityInfoW.argtypes[1:]]
+                get_security.restype=w.DWORD
+                target=handle
+            code=get_security(target,1,5,ctypes.byref(owner),None,ctypes.byref(acl),None,ctypes.byref(descriptor))
             if code:raise ctypes.WinError(code)
             if not acl:raise SourcePermissionError(path,'null_dacl')
-            info=Info()
-            if not self.adv.GetAclInformation(acl,ctypes.byref(info),ctypes.sizeof(info),2):raise ctypes.WinError(ctypes.get_last_error())
-            if info.count>4096:raise SourcePermissionError(path,'acl_too_large')
-            entries=[]
-            for index in range(info.count):
-                ace=w.LPVOID()
-                if not self.adv.GetAce(acl,index,ctypes.byref(ace)):raise ctypes.WinError(ctypes.get_last_error())
-                kind=ctypes.c_ubyte.from_address(ace.value).value;flags=ctypes.c_ubyte.from_address(ace.value+1).value
-                size=ctypes.c_uint16.from_address(ace.value+2).value
-                if size<8:raise SourcePermissionError(path,'invalid_acl')
-                mask=ctypes.c_uint32.from_address(ace.value+4).value
-                entries.append((kind,flags,mask,self.sid(ace.value+8) if kind==0 else None))
-            return self.sid(owner),entries
+            yield self.sid(owner),acl
         finally:
             if descriptor:self.kernel.LocalFree(descriptor)
+
+    def entries(self,path,acl):
+        w=self.w
+        class Info(ctypes.Structure):_fields_=[('count',w.DWORD),('used',w.DWORD),('free',w.DWORD)]
+        info=Info()
+        if not self.adv.GetAclInformation(acl,ctypes.byref(info),ctypes.sizeof(info),2):raise ctypes.WinError(ctypes.get_last_error())
+        if info.count>4096:raise SourcePermissionError(path,'acl_too_large')
+        entries=[]
+        for index in range(info.count):
+            ace=w.LPVOID()
+            if not self.adv.GetAce(acl,index,ctypes.byref(ace)):raise ctypes.WinError(ctypes.get_last_error())
+            kind=ctypes.c_ubyte.from_address(ace.value).value;flags=ctypes.c_ubyte.from_address(ace.value+1).value
+            size=ctypes.c_uint16.from_address(ace.value+2).value
+            if size<8:raise SourcePermissionError(path,'invalid_acl')
+            mask=ctypes.c_uint32.from_address(ace.value+4).value
+            entries.append((kind,flags,mask,self.sid(ace.value+8) if kind==0 else None))
+        return entries
+
+    def descriptor(self,path,*,handle=None):
+        with self.acl(path,handle=handle) as (owner,acl):
+            return owner,self.entries(path,acl)
 
 
 def validate_descriptor(path,owner,entries,allowed,ancestor=False):

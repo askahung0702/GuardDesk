@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .native_browser_identity import protected_browser_image, signed_publisher
+from .native_browser_identity import IdentityError, protected_browser_image, signed_publisher
 from .remote_trial import enabled
 from .update_native import folder
 from .update_packages import plain
@@ -33,17 +33,36 @@ def verify_publisher(image, expected):
 
 
 def trusted_bootstrap():
+    subject = '本版本的公司安裝入口 GuardDeskSetup.exe'
+    detail = '無法核對安裝入口及其上層資料夾的位置或存取權限。'
     try:
         image = release_directory() / 'GuardDeskSetup.exe'
         protected_browser_image(image)
-        from .source_permissions import WindowsSecurity, validate_descriptor, SYSTEM, ADMINISTRATORS
+        from .source_permissions import ADMINISTRATORS, SYSTEM, TRUSTED_INSTALLER, SourcePermissionError, WindowsSecurity, validate_descriptor
         security = WindowsSecurity()
+        owners = {SYSTEM, ADMINISTRATORS}
+        writers = owners | {TRUSTED_INSTALLER}
         for directory in list(image.parents)[:3]:
-            validate_descriptor(directory, *security.descriptor(directory), {SYSTEM, ADMINISTRATORS})
-        verify_publisher(image, publisher_pin())
+            owner, entries = security.descriptor(directory)
+            if owner not in owners:
+                raise SourcePermissionError(directory, 'untrusted_owner')
+            validate_descriptor(directory, owner, entries, writers)
+        subject = '公司發行者指紋檔 publisher.sha256'
+        detail = '公司發行者指紋檔無法讀取、格式錯誤或存取權限未通過檢查。'
+        pin = publisher_pin()
+        subject = '本版本的公司安裝入口 GuardDeskSetup.exe'
+        detail = '無法確認安裝入口的簽署者符合公司核准的發行者指紋。'
+        verify_publisher(image, pin)
         return image
     except (ValueError, OSError) as exc:
-        raise PermissionError('GUARDDESK_STAGE=installer_trust\n公司安裝入口或發行者驗證失敗。請 MIS 核對受保護位置的同版 GuardDeskSetup.exe、權限與簽章。') from exc
+        native_code = exc.native_code if isinstance(exc, IdentityError) else getattr(exc, 'winerror', None)
+        if isinstance(exc, FileNotFoundError) or native_code in (2, 3):
+            detail = f'在公司佈建的位置找不到{subject}。'
+        elif isinstance(exc, IdentityError) and exc.code == 'signature_not_trusted':
+            detail = 'Windows 未能驗證安裝入口的 Authenticode 簽章。'
+            if type(native_code) is int:
+                detail += f' Windows 驗章代碼 0x{native_code & 0xffffffff:08X}。'
+        raise PermissionError('GUARDDESK_STAGE=installer_trust\n' + detail) from exc
 
 
 def verify_programs(root):

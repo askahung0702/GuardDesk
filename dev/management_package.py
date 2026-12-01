@@ -1,7 +1,9 @@
 """Package an exact passing build; no installation, network or baseline promotion."""
 from pathlib import Path,PurePosixPath
-import hashlib,json,os,shutil,subprocess,zipfile
+import hashlib,json,os,shutil,subprocess,sys,tempfile,zipfile
 from worktree import digest,contained
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'source'))
 
 def write(path,body):
     with Path(path).open('x',encoding='utf-8') as stream:json.dump(body,stream,ensure_ascii=False,indent=2);stream.write('\n')
@@ -20,7 +22,84 @@ def verify_zip(path,expected):
         wanted=''.join(h+'  '+n+'\n' for n,h in sorted(expected.items())).encode('utf-8')
         if archive.read('SHA256SUMS.txt')!=wanted or archive.testzip():raise ValueError('ZIP checksum list or CRC differs')
 
-def package(root,stage,run,receipt,version,revision,env,signer=None):
+def approved_endpoint_msi(path, version, destination=None):
+    """Only accept bytes already approved for a manual download in this Server release."""
+    from guarddesk.endpoint_msi_release import APPROVED_RELEASES, MAX_MSI_BYTES, release_for_site
+    releases = [row for row in APPROVED_RELEASES if row['version'] == version]
+    if not releases:
+        raise ValueError('No approved manual endpoint MSI for this Server version')
+    path = Path(path)
+    if path.suffix.lower() != '.msi' or not path.is_file():
+        raise ValueError('Expected an existing endpoint MSI file')
+    with path.open('rb') as source:
+        size = os.fstat(source.fileno()).st_size
+        candidates = [row for row in releases if row['bytes'] == size]
+        if not 0 < size <= MAX_MSI_BYTES or not candidates:
+            raise ValueError('No approved manual endpoint MSI for this version and size')
+        sha = hashlib.sha256()
+        remaining = size
+        while remaining:
+            block = source.read(min(1024 * 1024, remaining))
+            if not block:
+                raise ValueError('Endpoint MSI changed during packaging')
+            sha.update(block)
+            if destination is not None:
+                destination.write(block)
+            remaining -= len(block)
+        if source.read(1):
+            raise ValueError('Endpoint MSI changed during packaging')
+    matches = [row for row in candidates if row['sha256'] == sha.hexdigest()]
+    if len(matches) != 1:
+        raise ValueError('Endpoint MSI does not uniquely match an approved release digest')
+    record = matches[0]
+    return release_for_site(releases, record['server'], record['ca_sha256'], record['update_key'])
+
+def verified_endpoint_msi(path, version):
+    """Validate the contents of the signed MSI against its approved site record."""
+    record = approved_endpoint_msi(path, version)
+    from endpoint_msi_contract import verify_package_site
+    verify_package_site(path, record=record, publisher_sha256=record.get('publisher_sha256'))
+    return record
+
+
+def verified_download_pool(folder, version, publisher_sha256, *, runtime_files=None):
+    from build_endpoint_msi import verify_handoff
+    from guarddesk.endpoint_msi_release import MAX_DOWNLOADS, package_name, releases_for_site
+    from guarddesk.update_packages import plain
+    from endpoint_msi_contract import verify_package_site
+    from prepare_endpoint_msi_payload import identifier
+
+    if not publisher_sha256:
+        raise ValueError('An approved signing publisher is required for downloadable MSIs')
+    folder = plain(folder)
+    members = sorted(folder.iterdir())
+    if not 0 < len(members) <= MAX_DOWNLOADS:
+        raise ValueError('Expected a nonempty, bounded directory of approved MSI build outputs')
+    verified = {}
+    for directory in members:
+        directory = plain(directory)
+        receipt = json.loads(plain(directory / 'receipt.json').read_bytes())
+        record = receipt['site']
+        filename = f'GuardDesk-Agent-{version}-x64.msi'
+        artifact = plain(directory / filename)
+        if (record['version'] != version or receipt['artifact'] != filename or not receipt['timestamped']
+                or receipt['defender']['passed'] is not True or not record.get('grant_sha256')
+                or not 0 < artifact.stat().st_size == record['bytes'] or digest(artifact) != record['sha256']):
+            raise ValueError('MSI download differs from its signed and scanned build receipt')
+        verify_package_site(artifact, record=record, publisher_sha256=publisher_sha256, runtime_files=runtime_files)
+        verify_handoff(artifact, identifier('File', 'GuardDesk.exe'), grant_sha256=record['grant_sha256'])
+        name = package_name(record)
+        if name in verified:
+            raise ValueError('Duplicate MSI download grant')
+        verified[name] = artifact, record
+    records = [record for _, record in verified.values()]
+    site = records[0]
+    if len(releases_for_site(records, site['server'], site['ca_sha256'], site['update_key'])) != len(records):
+        raise ValueError('The download pool must belong to one approved center')
+    return verified
+
+
+def package(root,stage,run,receipt,version,revision,env,signer=None,*,endpoint_msi=None,endpoint_msi_pool=None):
     root=Path(root).resolve();run=contained(root,run);receipt=contained(root,receipt)
     baseline=json.loads((root/'CURRENT-BASELINE.json').read_text(encoding='utf-8'))
     contract=json.loads((root/'DEVELOPMENT-BASELINE.json').read_text(encoding='utf-8'))
@@ -46,9 +125,35 @@ def package(root,stage,run,receipt,version,revision,env,signer=None):
     lock=json.loads((root/'dependencies/management-package.lock.json').read_text())
     compiler=Path(lock['compiler']);helper=run/'GuardDeskCenterPrepare.exe';source=stage/'tools/center_source_prepare.cs'
     if digest(compiler)!=lock['compiler_sha256']:raise ValueError('Reviewed compiler hash differs')
+    resources = ['/resource:' + str(manifest) + ',center-files']
+    manual_release = None
+    if endpoint_msi is not None:
+        from guarddesk.endpoint_msi_release import PACKAGE_NAME
+        manual_release = verified_endpoint_msi(endpoint_msi, version)
+        pin = run / 'manual-endpoint-msi-sha256'
+        with pin.open('xb') as output:
+            output.write(manual_release['sha256'].encode('ascii'))
+        resources.append('/resource:' + str(pin) + ',manual-endpoint-msi-sha256')
+    downloads = {}
+    download_catalog = {}
+    if endpoint_msi_pool is not None:
+        from guarddesk.endpoint_msi_release import DOWNLOAD_CATALOG
+
+        if not build.get('endpoint_files'):
+            raise ValueError('Downloadable MSIs require a verified same-cohort Agent file inventory')
+        downloads = verified_download_pool(endpoint_msi_pool, version, signer.publisher if signer else None,
+                                           runtime_files=build['endpoint_files'])
+        catalog = json.dumps([row for _, row in downloads.values()], separators=(',', ':'), sort_keys=True).encode('ascii')
+        download_catalog = {DOWNLOAD_CATALOG: catalog}
+        inventory = run / 'manual-endpoint-msi-downloads'
+        with inventory.open('x', encoding='ascii') as output:
+            for name, (_, row) in downloads.items():
+                output.write(f"{row['sha256']} {name}\n")
+            output.write(f'{hashlib.sha256(catalog).hexdigest()} {DOWNLOAD_CATALOG}\n')
+        resources.append('/resource:' + str(inventory) + ',manual-endpoint-msi-downloads')
     with (run/'helper-build.log').open('x',encoding='utf-8') as log:
         subprocess.run([str(compiler),'/nologo','/target:exe','/platform:x64','/optimize+',
-            '/out:'+str(helper),'/resource:'+str(manifest)+',center-files',str(source)],
+            '/out:'+str(helper),*resources,str(source)],
             stdout=log,stderr=subprocess.STDOUT,check=True,timeout=90,env=env)
     helper_signature=None
     if signer:
@@ -62,10 +167,16 @@ def package(root,stage,run,receipt,version,revision,env,signer=None):
         'paired_Agent_and_MIS_required':True,'automatic_installation_performed':False,
         'local_center_started':False,'source_build_receipt_sha256':digest(receipt),
         'preparation_source_sha256':digest(source),'preparation_helper_sha256':digest(helper)}
+    if manual_release is not None:
+        info['manual_endpoint_msi'] = {'name': PACKAGE_NAME, 'version': version,
+                                       'sha256': manual_release['sha256'], 'bytes': manual_release['bytes']}
+    if downloads:
+        info['manual_endpoint_msi_downloads'] = {'catalog': DOWNLOAD_CATALOG, 'count': len(downloads)}
     signing_text='未簽章，只供內部試用。'
     if signer:
-        info.update(publisher_sha256=signer.publisher,timestamped=False)
-        signing_text='自有程式使用內部測試憑證簽署，未加時間戳，限指定測試環境驗收。'
+        info.update(publisher_sha256=signer.publisher,timestamped=signer.timestamp)
+        signing_text=('自有程式使用內部測試憑證簽署並驗證 RFC 3161 時間戳，限指定測試環境驗收。'
+                      if signer.timestamp else '自有程式使用內部測試憑證簽署，未加時間戳，限指定測試環境驗收。')
     readme=f'''GuardDesk {version} / {revision} 完整管理中心內部試用包
 
 包含中心、標準全機Agent產包內容、MIS及匹配原生元件，不需拼湊修復包。
@@ -73,7 +184,8 @@ def package(root,stage,run,receipt,version,revision,env,signer=None):
 全新Server依中文精靈設定資料目錄、Server位址及管理帳號；不帶真實憑證或帳密。
 既有中心升級須停止原中心、依維護流程保留資料及設定，完整更新程式目錄，
 沿用原資料目錄的 Start-Management.cmd。不要重新初始化資料或端點身分。
-Server更新後，從該中心下載配套Agent及MIS；Server本身不會更新已安裝的端點。
+標準中心以 MSI 提供 Agent 手動下載。{('本包已包含核准的 Agent MSI。' if manual_release else '本包未附核准的 Agent MSI。')}
+已安裝端點使用 Agent 集中更新。MIS 工具可由中心另行下載。
 原生遠端、服務、授權與cohort必須整套匹配，不能單換DLL。
 
 Agent 故障恢復：一般工作程序異常採分階段重試，安全封鎖由 MIS 審查。
@@ -104,18 +216,35 @@ MIS在端點的管理員命令提示字元使用已安裝的服務工具（不�
     extra={'Setup-Management.cmd':module.launcher(),'GuardDeskCenterPrepare.exe':helper.read_bytes(),
         'BUILD-INFO.json':json.dumps(info,ensure_ascii=False,indent=2).encode('utf-8'),
         'README-Management.txt':readme.replace('\n','\r\n').encode('utf-8-sig')}
+    extra.update(download_catalog)
     hashes={'GuardDesk/'+n:row['sha256'] for n,row in build['files'].items()}
     hashes.update({n:hashlib.sha256(raw).hexdigest() for n,raw in extra.items()})
+    if manual_release is not None:
+        hashes[PACKAGE_NAME] = manual_release['sha256']
+    hashes.update({name: row['sha256'] for name, (_, row) in downloads.items()})
     candidate=run/f'GuardDesk-Management-{version}-internal-{revision}.zip'
     with zipfile.ZipFile(candidate,'x',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
         for name in sorted(build['files']):archive.write(product/name,'GuardDesk/'+name)
         for name,raw in extra.items():archive.writestr(name,raw)
+        if manual_release is not None:
+            with tempfile.TemporaryFile(dir=run) as snapshot:
+                if approved_endpoint_msi(endpoint_msi, version, snapshot) != manual_release:
+                    raise ValueError('Endpoint MSI changed after preparing the management helper')
+                snapshot.seek(0)
+                with archive.open(PACKAGE_NAME, 'w') as target:
+                    shutil.copyfileobj(snapshot, target, length=1024 * 1024)
+        for name, (artifact, _) in downloads.items():
+            archive.write(artifact, name)
         archive.writestr('SHA256SUMS.txt',''.join(h+'  '+n+'\n' for n,h in sorted(hashes.items())).encode('utf-8'))
     verify_zip(candidate,hashes)
     proof={'passed':True,'candidate':str(candidate),'sha256':digest(candidate),'file_hashes':hashes,
         'build_receipt_sha256':digest(receipt),'helper_source_sha256':digest(source),
         'compiler_sha256':digest(compiler),'signed':bool(signer),'deployable':False}
-    if signer:proof.update(helper_signature=helper_signature,publisher_sha256=signer.publisher,timestamped=False)
+    if signer:proof.update(helper_signature=helper_signature,publisher_sha256=signer.publisher,timestamped=signer.timestamp)
+    if manual_release is not None:
+        proof['manual_endpoint_msi'] = info['manual_endpoint_msi']
+    if downloads:
+        proof['manual_endpoint_msi_downloads'] = info['manual_endpoint_msi_downloads']
     write(run/'package.json',proof)
     return candidate,proof
 

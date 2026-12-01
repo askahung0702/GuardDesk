@@ -14,6 +14,7 @@ SCRIPT = Path(__file__).with_name('windows') / 'install-usb.ps1'
 
 MESSAGES = {
     'installer_trust': '公司安裝入口尚未通過驗證。請 MIS 核對公司佈建的同版安裝入口與發行者。',
+    'security_block': 'Windows 防護已阻擋本次安裝。請 MIS 檢查隔離事件及保留的安裝交易。',
     'script_policy': '選用控制所需的 PowerShell 腳本遭執行政策阻擋。請 MIS 核對有效政策與公司核准方式；Restricted 禁止所有腳本，單純簽章仍不足。請保留原端點資料。',
     'access_denied': 'Windows 拒絕存取或既有安裝權限不符。請 MIS 查看下方診斷；保留既有目錄與身分，不要刪除重裝。',
     'connection': '受保護元件無法連線或驗證 Server。確認公司網路、Server 與憑證後，雙擊同一個 Setup-Endpoint.cmd 重試。',
@@ -39,7 +40,8 @@ def diagnostic(code, text='', settings=None):
     lower = text.casefold()
     category = 'completed' if code == 0 else 'native_failed'
     if code:
-        if 'guarddesk_stage=installer_trust' in lower: category = 'installer_trust'
+        if re.search(r'^GUARDDESK_RECOVERY=\[\{"operation":"install_protection_block"', text, re.M): category = 'security_block'
+        elif 'guarddesk_stage=installer_trust' in lower: category = 'installer_trust'
         elif any(s in lower for s in ('pssecurityexception', 'not digitally signed', 'execution policies', 'about_execution_policies', 'running scripts is disabled', '未經數位簽署', '數位簽章', '禁止執行指令碼')): category = 'script_policy'
         elif any(s in lower for s in ('access is denied', 'access denied', 'permissionerror', '拒絕存取', '擁有者', '可由一般使用者改寫')): category = 'access_denied'
         elif any(s in lower for s in ('certificate_verify_failed', 'connectionerror', 'urlopen error', 'timed out', '連線', '憑證')): category = 'connection'

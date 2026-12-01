@@ -21,9 +21,12 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--version',required=True);p.add_argument('--cohort',type=Path,required=True);p.add_argument('--service',type=Path,required=True);p.add_argument('--notices',type=Path,required=True);p.add_argument('--tests',type=Path,required=True)
     p.add_argument('--signing-certificate', type=Path)
     p.add_argument('--publisher-sha256')
+    p.add_argument('--timestamp',action='store_true')
     a=p.parse_args()
     if bool(a.signing_certificate) != bool(a.publisher_sha256):
         p.error('Provide both --signing-certificate and --publisher-sha256')
+    if a.timestamp and not a.signing_certificate:
+        p.error('--timestamp requires --signing-certificate')
     if S.name!='remote-next-src':raise ValueError('Use the isolated development source')
     from guarddesk.update_packages import version,MAX_ZIP,MAX_TOTAL,MAX_FILES,safe_name
     from guarddesk import __version__
@@ -69,10 +72,10 @@ def main():
             sys.path.insert(0,str(R/'dev'))
             from internal_signing import InternalSigner
             from signed_management import signed_cohort,sign_product
-            signer=InternalSigner(a.signing_certificate,a.publisher_sha256)
+            signer=InternalSigner(a.signing_certificate,a.publisher_sha256,timestamp=a.timestamp)
             signed_root=B/'signed-cohort'
             signed_manifest,native_signatures=signed_cohort(C,signed_root,signer)
-            report['signatures']={'publisher_sha256':signer.publisher,'timestamped':False,
+            report['signatures']={'publisher_sha256':signer.publisher,'timestamped':signer.timestamp,
                                   'unsigned_cohort':cohort['build_id'],'native':native_signatures}
             C,cohort=signed_root,signed_manifest
             report['cohort']=cohort['build_id']

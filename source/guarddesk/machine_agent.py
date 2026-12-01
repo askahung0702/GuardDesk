@@ -11,6 +11,7 @@ from . import __version__
 PIPE = r'\\.\pipe\GuardDesk-MachineAgent-v1'
 MAX_MESSAGE = 4 * 1024 * 1024
 MAX_SESSIONS = 8
+HEARTBEAT_STATUS = '/local/heartbeat-status'
 SUPERVISOR_FAILURE = {'operation':'supervisor_thread','type':'diagnostic_unavailable'}
 USER_PATHS = frozenset(('/api/agent/heartbeat', '/api/agent/events',
     '/api/agent/custom-settings', '/api/agent/custom-status',
@@ -58,6 +59,7 @@ class Router:
         self.remote_stop_notifications = set()
         self.inventory = {}
         self.ready = {}
+        self.heartbeat_receipts = {}
         self.removal = None
         import secrets
         self.generation = secrets.token_hex(16)
@@ -125,6 +127,8 @@ class Router:
         elif path == '/api/agent/heartbeat':
             body.pop('native_idle_revision',None)
             if body.get('idle_heartbeat') is True or getattr(self.agent,'idle_revision',0):
+                with self.lock:
+                    self.heartbeat_receipts.pop(peer['session'], None)
                 return self.online_call(path,{'idle_heartbeat':True,'inventory':{}})
             inventory = body.get('inventory')
             if not isinstance(inventory, dict): raise ValueError('Invalid session inventory')
@@ -161,6 +165,8 @@ class Router:
                     for n, s in sorted(self.sessions().items())][:MAX_SESSIONS]}
             # The shared center inventory remains a computer record; preserve
             # the current caller's collector details and show all sessions.
+            if not remote_trial.enabled():
+                return self.forward_session_heartbeat(peer, body)
         elif path == '/api/agent/custom-settings':
             if body != {'protocol': 2}: raise ValueError('Invalid custom settings request')
         elif path == '/api/agent/custom-status':
@@ -170,6 +176,55 @@ class Router:
         elif path.startswith('/api/agent/remote/'):
             return self.remote(path, body, peer, state)
         return self.online_call(path, body)
+
+    def forward_session_heartbeat(self, peer, body):
+        # A local heartbeat attempt is useful for supervisor diagnostics even
+        # if transport fails. Only a committed center reply can confirm installation.
+        from .policy import decode_agent_policy
+        session = peer['session']
+        attempt = (peer['sid'], peer['logon'], time.monotonic())
+        with self.lock:
+            if session not in self.heartbeat_receipts and len(self.heartbeat_receipts) >= MAX_SESSIONS:
+                oldest = min(self.heartbeat_receipts, key=lambda key: self.heartbeat_receipts[key][0][2])
+                del self.heartbeat_receipts[oldest]
+            self.heartbeat_receipts[session] = (attempt, None)
+        reply = self.online_call('/api/agent/heartbeat', body)
+        if body['inventory'].get('agent_version') != __version__ or not isinstance(reply, dict):
+            return reply
+        received = reply.get('server_time')
+        policy = reply.get('policy')
+        if (type(received) not in (float, int) or not 0 < received < 2**53
+                or reply.get('inventory_required') or not isinstance(policy, dict)
+                or type(policy.get('version')) is not int or policy['version'] < 0
+                or policy.get('heartbeat_only') or not isinstance(policy.get('body'), dict) or not policy['body']):
+            return reply
+        try:
+            decode_agent_policy(policy)
+        except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+            return reply
+        with self.lock:
+            current = self.heartbeat_receipts.get(session)
+            if current and current[0] is attempt:
+                self.heartbeat_receipts[session] = (attempt, received)
+        return reply
+
+    def session_heartbeat_status(self, session, sid):
+        """Read one receipt. The listener derives both selectors from the actual local pipe."""
+        from .policy_progress import ONLINE_SECONDS
+        state = self.sessions().get(session)
+        if (not state or state.get('query_failed') or state['sid'] != sid
+                or ('time' in state and time.time() - state['time'] > 15)):
+            raise PermissionError('Logon session unavailable')
+        result = {'device_id': self.agent.config['device_id'], 'version': __version__,
+                  'confirmed': False, 'age_seconds': None, 'server_time': None}
+        with self.lock:
+            record = self.heartbeat_receipts.get(session)
+            if record:
+                (account_sid, logon, started), received = record
+                age = time.monotonic() - started
+                if received is not None and (account_sid, logon) == (sid, state['logon']) and 0 <= age < ONLINE_SECONDS:
+                    result.update(confirmed=True, age_seconds=int(age), server_time=received)
+        return result
 
     def uninstall(self,path,body,peer,state):
         if body.get('role')!='main':raise PermissionError('Only own user cleanup is available')
@@ -432,6 +487,9 @@ class Router:
 
     def end_session(self, session, logon):
         with self.lock:
+            record = self.heartbeat_receipts.get(session)
+            if record and record[0][1] == logon:
+                self.heartbeat_receipts.pop(session)
             removed = self._invalidate_remote(session, logon)
             removed = list(set(removed) | self.remote_stop_notifications)
             self.remote_stop_notifications.clear()

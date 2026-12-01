@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?if $(sys.BUILDARCH) != x64 ?>
+    <?error GuardDesk Agent requires an x64 package. ?>
+  <?endif ?>
+
+  <!-- The release build supplies one ProductCode per three-part MSI version. -->
+  <Package Name="GuardDesk Agent" Manufacturer="example.com" Language="1028" Codepage="950"
+           Version="$(ProductVersion)" ProductCode="$(ProductCode)"
+           UpgradeCode="B6073440-F02B-4329-A803-580E2B7D61E4"
+           InstallerVersion="500" Scope="perMachine" Compressed="yes">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="這台電腦已安裝較新的 GuardDesk Agent。" />
+    <Launch Condition="Installed OR NOT RollbackDisabled"
+            Message="Windows Installer 必須啟用復原功能才能安裝或升級 GuardDesk Agent。" />
+    <!-- MIS schedules any required OS reboot after the installation transaction. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <?ifdef EnrollmentMedia ?>
+      <Property Id="GUARDDESK_NATIVE_SERVICE" Secure="yes">
+        <RegistrySearch Id="FindGuardDeskNativeService" Root="HKLM"
+                        Key="SYSTEM\CurrentControlSet\Services\GuardDeskRemote" Name="ImagePath"
+                        Type="raw" Bitness="always64" />
+      </Property>
+      <Launch Condition="REMOVE = &quot;ALL&quot; OR UILevel = 5"
+              Message="請以實際使用者身分雙擊 MSI，完成 GuardDesk 註冊及安裝。" />
+      <CustomAction Id="RequireGuardDeskRemoval" Error="請先由 MIS 使用 GuardDesk Agent 移除工具，完成後再移除此 MSI。" />
+      <?ifdef DomainEnrollment ?>
+        <Binary Id="DomainEnrollmentBootstrap" SourceFile="$(MediaSetup)" />
+        <CustomAction Id="PrepareDomainIdentity" BinaryRef="DomainEnrollmentBootstrap"
+                      ExeCommand='endpoint-msi-domain-prepare "[UserSID]"'
+                      Execute="commit" Return="check" Impersonate="no" />
+        <CustomAction Id="ActivateGuardDesk" FileRef="$(AgentProgramFileId)"
+                      ExeCommand='endpoint-setup --msi-domain --connection "[#MediaConnection]"'
+                      Execute="immediate" Return="check" Impersonate="yes" />
+      <?else?>
+      <?ifdef DownloadEnrollment ?>
+      <Binary Id="GuardDeskEnrollmentGrant" SourceFile="$(MediaGrant)" />
+      <CustomAction Id="PreparePublisherTrust" FileRef="SignedSetup"
+                    ExeCommand="endpoint-msi-publisher-prepare" Execute="commit" Return="check" Impersonate="no" />
+      <CustomAction Id="ActivateGuardDesk" FileRef="$(AgentProgramFileId)"
+                    ExeCommand='endpoint-setup --msi-download "[OriginalDatabase]" --connection "[#MediaConnection]"'
+                    Execute="immediate" Return="check" Impersonate="yes" />
+      <?else?>
+      <CustomAction Id="ActivateGuardDesk" FileRef="$(AgentProgramFileId)"
+                    ExeCommand='endpoint-setup --msi-interactive --connection "[#MediaConnection]"'
+                    Execute="immediate" Return="check" Impersonate="yes" />
+      <?endif?>
+      <?endif?>
+      <InstallExecuteSequence>
+        <Custom Action="RequireGuardDeskRemoval" After="InstallValidate"
+                Condition='REMOVE = "ALL" AND GUARDDESK_NATIVE_SERVICE AND NOT UPGRADINGPRODUCTCODE' />
+        <?ifdef DownloadEnrollment ?>
+          <Custom Action="PreparePublisherTrust" After="InstallFiles"
+                  Condition='UILevel = 5 AND NOT (REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE' />
+        <?endif?>
+        <?ifdef DomainEnrollment ?>
+          <Custom Action="PrepareDomainIdentity" After="InstallFiles"
+                  Condition='UILevel = 5 AND NOT (REMOVE = "ALL") AND NOT GUARDDESK_NATIVE_SERVICE' />
+        <?endif?>
+      </InstallExecuteSequence>
+      <InstallUISequence>
+        <Custom Action="ActivateGuardDesk" After="ExecuteAction"
+                Condition='UILevel = 5 AND NOT (REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE' />
+      </InstallUISequence>
+    <?else?>
+      <StandardDirectory Id="ProgramFiles64Folder">
+        <Directory Id="GuardDeskInstallFolder" Name="GuardDeskPilot" />
+      </StandardDirectory>
+    <?endif?>
+
+    <Feature Id="Endpoint" Title="GuardDesk Agent" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="GuardDeskPublicEnrollment" />
+      <ComponentGroupRef Id="GuardDeskEndpointComponents" />
+      <?ifdef EnrollmentMedia ?>
+        <ComponentGroupRef Id="GuardDeskEnrollmentMedia" />
+      <?endif?>
+    </Feature>
+  </Package>
+</Wix>

@@ -1,8 +1,12 @@
+import hashlib
+import json
+import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch,Mock
 from pathlib import Path
 from guarddesk import remote_service
-from tools.probe_recovery_maintenance import cases,fixture,rejected
+from tools.probe_recovery_maintenance import baseline_adapter,cases,fixture,rejected
 from tools.offline_build_guard import guarded_main
 
 class RecoveryMaintenanceTest(unittest.TestCase):
@@ -19,6 +23,41 @@ class RecoveryMaintenanceTest(unittest.TestCase):
 
     def test_disabled_service_read_start_and_safe_removal_boundaries(self):
         self.assertEqual(len(cases(remote_service)),8)
+
+    def test_legacy_111_contract_rejects_mutations_while_disabled(self):
+        with patch.object(remote_service.Service, 'read', autospec=True) as read:
+            read.side_effect = lambda service, handle, allow_disabled=False: service._configuration(handle)[0]
+            self.assertIsNotNone(fixture(remote_service, 2).query())
+            for action in ('start', 'stop', 'delete'):
+                with self.subTest(action=action):
+                    service = fixture(remote_service, 4)
+                    expected = fixture(remote_service, 2).query()
+                    rejected(lambda: service.action(expected, action))
+                    self.assertEqual(service.api.mutations, [])
+
+    def test_baseline_adapter_checks_exact_archive_and_declared_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            archive = scratch/'baseline.zip'
+            owned = b'Inert owned adapter'
+            with zipfile.ZipFile(archive, 'x') as package:
+                package.writestr('BUILD-INFO.json', json.dumps({'version':'0.4.122','packaging_revision':'001'}))
+                package.writestr('GuardDesk/GuardDesk.exe', owned)
+            pin = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with patch('tools.probe_recovery_maintenance.frozen_module', return_value=remote_service) as load:
+                for version, revision, sha256 in [('0.4.111','001',pin), ('0.4.122','002',pin),
+                                                  ('0.4.122','001','0'*64)]:
+                    with self.subTest(version=version, revision=revision, sha256=sha256), self.assertRaisesRegex(ValueError,'differs'):
+                        baseline_adapter(archive, scratch, version=version, revision=revision, sha256=sha256)
+                load.assert_not_called()
+                def read_fixture(executable, name):
+                    self.assertEqual(executable.read_bytes(), owned)
+                    return remote_service
+                load.side_effect = read_fixture
+                module, digest = baseline_adapter(archive, scratch, version='0.4.122', revision='001', sha256=pin)
+                self.assertEqual(len(cases(module)), 8)
+                self.assertEqual(digest, hashlib.sha256(owned).hexdigest())
+                load.assert_called_once()
 
     def test_immediate_fence_readback_failure_is_not_accepted(self):
         service=fixture(remote_service,2);expected=service.query()

@@ -52,11 +52,14 @@ class Server(ThreadingHTTPServer):
     daemon_threads = False
     max_request_threads = 64
 
-    def __init__(self, address, store, tls=False, context=None, surface='all', shared=None,endpoint_source=None):
+    def __init__(self, address, store, tls=False, context=None, surface='all', shared=None,endpoint_source=None,
+                 domain_enrollment=None):
         self.endpoint_source=shared.endpoint_source if shared else endpoint_source
         self.surface = surface
         self.context = context
         self.request_slots = threading.BoundedSemaphore(self.max_request_threads)
+        self.domain_enrollment = domain_enrollment
+        self.domain_enrollment_slots = threading.BoundedSemaphore(4)
         self.store, self.tls = store, tls
         if shared:self.store.share_ingestion(shared.store)
         from .event_storage import DayWriter
@@ -74,6 +77,7 @@ class Server(ThreadingHTTPServer):
         self.remote_stop=threading.Event()
         self.remote_thread=threading.Thread(target=self.remote_cleanup,daemon=True)
         self.package_lock = shared.package_lock if shared else threading.Lock()
+        self.manual_installer_slot = shared.manual_installer_slot if shared else threading.BoundedSemaphore(1)
         self.browser_publication_slots=shared.browser_publication_slots if shared else threading.BoundedSemaphore(2)
         self.event_search_slots=shared.event_search_slots if shared else threading.BoundedSemaphore(2)
         from .audit_search import Registry
@@ -169,6 +173,14 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "GuardDesk/" + __version__
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            if getattr(self, '_domain_exchange', None) is not None:
+                from .domain_enrollment import close_exchange
+                close_exchange(self)
 
     def log_message(self, *args):
         pass  # Never log cookies, bodies, enrollment tokens or credentials.
@@ -278,10 +290,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, method):
         self.connection.settimeout(15)
+        self.close_connection = True
+        self.protocol_version = 'HTTP/1.0'
         path=''
         try:
             self.check_host()
             path = urlsplit(self.path).path
+            if getattr(self, '_domain_exchange', None) is not None and (method != 'POST' or path != '/api/agent/domain-enrollment'):
+                raise APIError(400, '請先完成目前的網域註冊驗證')
             if path.startswith('/api/support/'):
                 from .mis_support import route
                 body=self.body() if method=='POST' else {}
@@ -294,6 +310,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(403, '此連接埠僅供端點連線，管理畫面請在 Server 本機開啟')
             if self.server.surface == 'console' and path.startswith('/api/agent/'):
                 raise APIError(403, '端點請使用 HTTPS 連接埠')
+            if method == 'POST' and path == '/api/agent/domain-enrollment':
+                from .domain_enrollment import register
+                policy = self.server.domain_enrollment
+                if policy is None:
+                    raise APIError(404, '網域電腦註冊尚未啟用')
+                status, result, headers, mime = register(self, self.body(), policy)
+                if status == 401:
+                    self.protocol_version = 'HTTP/1.1'
+                    headers['Connection'] = 'keep-alive'
+                return self.send(status, result, mime, headers)
             if method == "GET" and path in ("/", "/app.js", "/management.js", "/audit_ui.js", "/audit_reports_ui.js", "/remote_ui.js", "/updates_ui.js", "/software_ui.js", "/improvements_ui.js", "/custom_settings_ui.js", "/custom_library_ui.js", "/category_library_ui.js", "/mail_reports_ui.js", "/style.css"):
                 filename,mime=('index.html','text/html; charset=utf-8') if path=='/' else (path[1:],'text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8')
                 return self.send(200, (STATIC / filename).read_bytes(), mime)
@@ -311,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
             if method=='GET' and path=='/api/mail-reports/preview':return self.preview_mail_report()
             if method=='POST' and path=='/api/agent/updates/wait':return self.wait_update()
             if method == 'POST' and path == '/api/endpoint-package':
-                self.body()
+                if self.body():raise APIError(400, '下載端點安裝包不接受額外參數')
                 return self.send_endpoint_package()
             if method=='POST' and path in ('/api/mis-support-package','/api/mis-support-executable'):
                 body=self.body()
@@ -343,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                     if user['role']=='support':raise APIError(403,'需要稽核查詢權限')
                     self.server.event_search_registry.cancel(user['token'],body['request_id'])
                 return self.send(200,{'ok':True})
-            if path in ('/api/deployment/rotate','/api/deployment/revoke') and method == 'POST':
+            if path in ('/api/deployment/rotate','/api/deployment/revoke','/api/deployment/revoke-msi') and method == 'POST':
                 return self.deployment_action(path.rsplit('/',1)[-1], self.body())
             body = self.body() if method == "POST" else {}
             with self.server.store.connect(event_ingest=method=='POST' and path=='/api/agent/events') as db:
@@ -355,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:db.execute('BEGIN')
                 result, headers, mime = self.route(db, method, path, body)
             if method=='POST' and path in ('/api/updates/jobs','/api/updates/cancel','/api/updates/cancel-waiting','/api/updates/notify','/api/agent/updates/status'):
-                self.update_changed(path,body,result)
+                self.update_changed(body,result)
             self.send(200, result, mime, headers)
         except deployment.DeploymentError as exc:
             self.send(409, {'error':str(exc)})
@@ -472,8 +498,9 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.store.connect() as db:self.agent(db)  # revoke while waiting
         return self.send(200,result)
 
-    def update_changed(self,path,body,result):
-        ids=result.get('job_ids',[]) if path in ('/api/updates/jobs','/api/updates/cancel-waiting') else [body.get('job_id')]
+    def update_changed(self,body,result):
+        ids=result.get('job_ids',[body.get('job_id')])
+        if not ids:return
         with self.server.store.connect() as db:
             devices=[row[0] for jid in ids for row in db.execute('SELECT device_id FROM update_jobs WHERE id=?',(jid,))]
         if devices:self.server.update_signals.notify(devices)
@@ -482,7 +509,9 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.store.connect() as db:
             user = self.session(db, mutate=True, admin=True)
             actor = user['username']
-        from .endpoint_package import application_directory, build
+        if self.server.endpoint_source is None:
+            return self.send_manual_installer()
+        from .endpoint_package import build
         from .server_setup import secure_directory
         root = self.server.store.path.resolve().parent
         connection = root / 'Endpoint-Connection.zip'
@@ -492,12 +521,10 @@ class Handler(BaseHTTPRequestHandler):
         target = None
         try:
             selected=self.server.endpoint_source
-            version=selected['version'] if selected is not None else __version__
+            version=selected['version']
             try:
-                if selected is not None:
-                    from .endpoint_source import inspect
-                    source=inspect(selected)
-                else:source=application_directory()
+                from .endpoint_source import inspect
+                source=inspect(selected)
             except (OSError,ValueError) as exc:raise APIError(409,'遠端專用端點成品未通過核對；請核對設定與原成品，不會改用中心執行包') from exc
             directory = Path(tempfile.mkdtemp(prefix='guarddesk-endpoint-', dir=root))
             # mkdtemp creates an empty folder; establish private ACL before output.
@@ -506,11 +533,11 @@ class Handler(BaseHTTPRequestHandler):
             from .source_permissions import SourcePermissionError
             try:deployment.prepare_connection(self.server.store, connection, actor)
             except SourcePermissionError as exc:raise APIError(409,'擴充發布金鑰的私人目錄權限檢查未通過；請 MIS 核對資料目錄 ACL（'+exc.reason+'），不會自動放寬權限') from exc
-            try: build(source, connection, target,version=version,manifest_sha256=selected['manifest_sha256'] if selected is not None else None)
+            try: build(source, connection, target,version=version,manifest_sha256=selected['manifest_sha256'])
             except ValueError as exc: raise APIError(409, str(exc)[:400]) from exc
             if target.stat().st_size > 64 * 1024 * 1024: raise APIError(409, '安裝包超過 64 MiB，請 MIS 核對程式目錄')
             with self.server.store.connect() as db:
-                Store.event(db, 'console', 'admin.endpoint_package', 'info', {'actor': actor, 'version': version,'dedicated_endpoint':selected is not None})
+                Store.event(db, 'console', 'admin.endpoint_package', 'info', {'actor': actor, 'version': version,'dedicated_endpoint':True})
             self.send_response(200)
             self.send_header('Content-Type', 'application/zip')
             self.send_header('Content-Length', str(target.stat().st_size))
@@ -526,6 +553,46 @@ class Handler(BaseHTTPRequestHandler):
                 try: directory.rmdir()
                 except OSError: pass
             self.server.package_lock.release()
+
+    def send_manual_installer(self):
+        from ipaddress import ip_address
+
+        from .endpoint_msi_release import ManualInstallerError, verified_installer
+        from .endpoint_package import application_directory
+        from .download_enrollment import issue
+        if not self.server.manual_installer_slot.acquire(blocking=False):
+            raise APIError(429, '另一個 Agent MSI 正在下載，請稍後重試。')
+        try:
+            trusted_transport = self.server.tls or ip_address(self.client_address[0]).is_loopback
+            with self.server.store.connect() as db:
+                issued = {row[0] for row in db.execute('SELECT grant_hash FROM msi_enrollments WHERE version=?', (__version__,))}
+                revoked = {row[0] for row in db.execute('SELECT grant_hash FROM msi_shared_enrollments WHERE version=? AND revoked=1', (__version__,))}
+            with verified_installer(application_directory().parent, self.server.store.path.resolve().parent, __version__,
+                                    issued=issued, revoked=revoked, repair_permissions=trusted_transport) as (release, stream):
+                with self.server.store.connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    user = self.session(db, mutate=True, admin=True)
+                    if release.get('grant_sha256'):
+                        if not trusted_transport:
+                            raise APIError(403, '請透過 HTTPS 管理中心下載 Agent MSI。')
+                        shared = release.get('shared_enrollment', False)
+                        if not issue(db, release['grant_sha256'], release['version'], shared=shared):
+                            raise APIError(409, '新版 MSI 安裝授權已停用。' if shared else '此份 Agent MSI 已發出，請重新下載。')
+                    Store.event(db, 'console', 'admin.endpoint_package', 'info',
+                                {'actor':user['username'], 'version':release['version'], 'format':'msi', 'sha256':release['sha256']})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-msi')
+                self.send_header('Content-Length', str(release['bytes']))
+                self.send_header('Content-Disposition', f'attachment; filename="GuardDesk-Agent-{release["version"]}-x64.msi"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                while chunk := stream.read(65536):
+                    self.wfile.write(chunk)
+        except ManualInstallerError as exc:
+            raise APIError(409, str(exc)) from exc
+        finally:
+            self.server.manual_installer_slot.release()
 
     def import_software(self):
         from .software_contract import MAX_PACKAGE,GIB
@@ -657,11 +724,21 @@ class Handler(BaseHTTPRequestHandler):
                 except sqlite3.Error:pass  # The bounded lease expires if the cleanup write fails.
 
     def deployment_action(self, action, body):
+        from .download_enrollment import revoke_shared, shared_status
+
         with self.server.store.connect() as db:
             user = self.session(db, mutate=action!='status', admin=True)
             actor = user['username']
-            if action == 'status': return self.send(200, deployment.status(db))
+            if action == 'status': return self.send(200, {**deployment.status(db), 'msi':shared_status(db)})
         if not isinstance(body,dict) or body.get('confirm') != action: raise APIError(400,'請確認部署碼操作')
+        if action == 'revoke-msi':
+            with self.server.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                actor = self.session(db, mutate=True, admin=True)['username']
+                count = revoke_shared(db)
+                Store.event(db, 'console', 'deployment.msi_revoked', 'info', {'actor':actor, 'count':count})
+                result = {**deployment.status(db), 'msi':shared_status(db)}
+            return self.send(200, result)
         if not self.server.package_lock.acquire(blocking=False): raise APIError(429,'安裝包製作中，請稍後重試')
         try:
             if action == 'rotate':
@@ -674,7 +751,7 @@ class Handler(BaseHTTPRequestHandler):
                     current = deployment.status(db)
                     db.execute('UPDATE deployment_codes SET revoked=1 WHERE revoked=0')
                     Store.event(db,'console','deployment.revoked','info',{'actor':actor,'code_id':current['code']['id'] if current['code'] else None})
-            with self.server.store.connect() as db: result = deployment.status(db)
+            with self.server.store.connect() as db: result = {**deployment.status(db), 'msi':shared_status(db)}
             return self.send(200, result)
         finally: self.server.package_lock.release()
 
@@ -682,6 +759,15 @@ class Handler(BaseHTTPRequestHandler):
         headers, mime = {}, "application/json; charset=utf-8"
         if method == "POST" and path == "/api/login":
             return self.login(db,body)
+        from .download_enrollment import ROUTE
+        if method == 'POST' and path == ROUTE:
+            from .download_enrollment import register
+            if not self.server.tls or self.server.surface == 'console':
+                raise APIError(403, 'MSI 註冊需使用 HTTPS 端點連接埠。')
+            result = register(db, body, __version__, self.client_address[0])
+            if result is None:
+                raise APIError(401, '這份 MSI 的註冊授權已失效，請向 MIS 取得有效的安裝檔。')
+            return result, {'Cache-Control': 'no-store'}, mime
         if method=='POST' and path=='/api/removal-result':
             from . import removal_full
             auth=self.headers.get('Authorization','')
@@ -695,7 +781,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(401, "註冊碼無效、過期或已停用；共用安裝包請向 MIS 取得新版")
             device_id, agent_token = secrets.token_hex(12), secrets.token_urlsafe(32)
             if enrollment: db.execute("UPDATE enrollments SET used=1 WHERE token=?", (digest(token),))
-            db.execute("INSERT INTO devices(id,token,name,department,last_seen,enrolled_at,last_address) VALUES (?,?,?,?,?,?,?)", (device_id, digest(agent_token), name, department, time.time(),time.time(),self.client_address[0]))
+            db.execute("INSERT INTO devices(id,token,name,department,last_seen,enrolled_at,last_address) VALUES (?,?,?,?,0,?,?)",
+                       (device_id, digest(agent_token), name, department, time.time(), self.client_address[0]))
             Store.event(db, device_id, "device.enrolled", "info", {"name": name, "department": department,'enrollment_source':'deployment' if shared else 'single_use','deployment_id':shared})
             return {"device_id": device_id, "token": agent_token, "policy": agent_policy_wire(management.ControlPlane(db).bundle({'id':device_id,'name':name,'group_id':None,'inventory':{}}))}, headers, mime
         if method == "POST" and path.startswith("/api/agent/"):
@@ -1014,7 +1101,9 @@ class Handler(BaseHTTPRequestHandler):
             if parse_qs(urlsplit(self.path).query).get('compact')==['1']:devices=[fleet.compact(d) for d in devices]
             from .event_storage import overview_stats
             stats = None if parse_qs(urlsplit(self.path).query).get('stats')==['0'] else overview_stats(db,now)
-            return {"devices": devices, "stats": stats, "policy": Store.policy(db), "server_time": now,**plane.catalog(devices)}, headers, mime
+            package_format = 'remote_trial_zip' if getattr(self.server, 'endpoint_source', None) is not None else 'msi'
+            return {"devices": devices, "stats": stats, "policy": Store.policy(db), "server_time": now,
+                    "endpoint_package_format": package_format, **plane.catalog(devices)}, headers, mime
         if method=='GET' and path=='/api/device-detail':
             from . import fleet
             params=parse_qs(urlsplit(self.path).query);device_id=params.get('device_id',[''])[0]
@@ -1219,7 +1308,8 @@ def tls_context(host, cert=None, key=None):
     return None
 
 
-def serve(db_path, host="127.0.0.1", port=8787, cert=None, key=None, surface='all', shared=None,endpoint_source=None):
+def serve(db_path, host="127.0.0.1", port=8787, cert=None, key=None, surface='all', shared=None,endpoint_source=None,
+          domain_enrollment=None):
     if surface not in ('all', 'agent', 'console'):
         raise ValueError('Server 介面類型不正確')
     if surface == 'console' and host not in ('127.0.0.1', 'localhost'):
@@ -1228,12 +1318,15 @@ def serve(db_path, host="127.0.0.1", port=8787, cert=None, key=None, surface='al
         raise ValueError('端點介面必須使用 TLS')
     # Invalid TLS fails before DB creation, listening or background tasks.
     context = tls_context(host, cert, key)
+    if domain_enrollment is not None and (context is None or surface == 'console'):
+        raise ValueError('網域註冊須在端點 HTTPS 介面啟用')
     from .server_config import local_database
     db_path = local_database(db_path)
     from .storage_maintenance import DatabaseLease
     lease=shared.database_lease.retain() if shared and getattr(shared,'database_lease',None) else DatabaseLease(db_path)
     try:
-        server=Server((host, port), Store(db_path), tls=bool(context), context=context, surface=surface, shared=shared,endpoint_source=endpoint_source)
+        server=Server((host, port), Store(db_path), tls=bool(context), context=context, surface=surface, shared=shared,
+                      endpoint_source=endpoint_source, domain_enrollment=domain_enrollment)
         server.database_lease=lease
         return server
     except BaseException:

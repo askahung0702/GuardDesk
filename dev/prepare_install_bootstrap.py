@@ -82,11 +82,14 @@ if __name__ == '__main__':
     parser.add_argument('--publisher-sha256', required=True, help='Approved DER code-signing certificate digest')
     parser.add_argument('--signing-certificate', type=Path,
                         help='Also compile and sign the outer setup for offline internal testing (DER .cer)')
+    parser.add_argument('--timestamp', action='store_true', help='Verify an RFC 3161 timestamp on the signed setup')
     args = parser.parse_args()
+    if args.timestamp and not args.signing_certificate:
+        parser.error('--timestamp requires --signing-certificate')
     signer = None
     if args.signing_certificate:
         from internal_signing import InternalSigner
-        signer = InternalSigner(args.signing_certificate, args.publisher_sha256)
+        signer = InternalSigner(args.signing_certificate, args.publisher_sha256, timestamp=args.timestamp)
         signer.check_account()
     prepare(args.source, args.output, args.manifest_sha256.lower(), args.publisher_sha256.lower())
     if signer:
@@ -102,6 +105,6 @@ if __name__ == '__main__':
         signature = signer.sign_build_file(setup, digest(setup))
         signer.write_public_files(resources)
         result = {'file': setup.relative_to(resources).as_posix(), **signature, 'publisher_sha256': signer.publisher,
-                  'endpoint_manifest_sha256': args.manifest_sha256.lower(), 'timestamped': False, 'deployable': False}
+                  'endpoint_manifest_sha256': args.manifest_sha256.lower(), 'timestamped': signer.timestamp, 'deployable': False}
         (resources / 'setup-signature.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
         print(json.dumps(result))

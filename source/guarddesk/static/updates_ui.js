@@ -17,7 +17,7 @@ function restoreUpdatesDraft(d){
 function releaseOptions(){return updatesData.releases.filter(r=>r.deployment?.scope!=='server_only').map(r=>`<option value="${r.id}" ${r.id===updatesData.latest_release_id?'selected':''}>v${esc(r.version)}${r.id===updatesData.latest_release_id?' · 最新可用':''}${r.id===updatesData.bundled_release?.release_id?' · Server 隨附':''}</option>`).join('');}
 function bundledVersionCard(){
  if(updatesData.bundled_release?.status==='remote_trial_manual_only')return card('遠端測試安裝包','獨立測試中心', '<div class="card-body"><p id="bundled-release-state" data-status="remote_trial_manual_only">此中心提供指定的遠端測試安裝包，請從「端點裝置」下載。集中更新尚未開放；安裝後仍需驗證遠端、UAC 與公司防護。</p></div>');
- const b=updatesData.bundled_release||{status:'not_packaged'},errors={missing_manifest:'隨附版本清單遺失，請重新放入完整管理中心程式。',integrity_failed:'隨附程式與版本清單不一致，請重新放入完整管理中心程式。',version_conflict:'相同版本已有不同成品，請確認管理中心與原發布版本。',signing_unavailable:'內部更新簽章資料遺失，請還原原有更新金鑰。',repository_full:'版本保留數已滿，請 MIS 歸檔舊版本。',storage_failed:'更新套件儲存異常，請檢查資料磁碟及原套件。',preparation_failed:'隨附版本尚未準備成功，請檢查管理中心資料目錄後重試。'};
+ const b=updatesData.bundled_release||{status:'not_packaged'},errors={missing_manifest:'隨附版本清單遺失，請重新放入完整管理中心程式。',integrity_failed:'隨附程式與版本清單不一致，請重新放入完整管理中心程式。',version_conflict:'相同版本已有不同成品，請確認管理中心與原發布版本。',signing_unavailable:'所內更新簽章資料遺失，請還原原有更新金鑰。',repository_full:'版本保留數已滿，請 MIS 歸檔舊版本。',storage_failed:'更新套件儲存異常，請檢查資料磁碟及原套件。',preparation_failed:'隨附版本尚未準備成功，請檢查管理中心資料目錄後重試。'};
  errors.source_not_private='請 MIS 確認管理中心程式目錄及上層目錄的擁有者與寫入權限後重試。';
  const diagnostic=b.diagnostic,reasons={untrusted_owner:'擁有者不受信任',untrusted_write:'其他帳戶可改寫此位置',permission_unreadable:'無法讀取安全資訊',null_dacl:'缺少存取控制',invalid_acl:'存取控制格式異常',acl_too_large:'存取控制超出上限',path_too_deep:'目錄層數超出上限',source_too_large:'來源檔案數超出上限'};
  const message=b.status==='server_only'?'此版本僅更新管理中心，既有 Agent 不需派送。':b.status==='ready'?'已就緒，可直接選擇端點派送。':b.status==='preparing'?'正在驗證並準備隨附版本，完成後會自動加入目標版本。':b.status==='not_packaged'?'此管理中心未含隨附版本，請使用完整管理中心執行包。':errors[b.code]||'隨附版本尚未就緒，請重試。';
@@ -142,6 +142,17 @@ function bindUpdates(){
    showUpdateDispatch(await api('/api/updates/jobs/preview',body));
   }catch(e){toast(e.message);}finally{button.disabled=false;}
  });
- document.querySelectorAll('[data-update-cancel]').forEach(b=>b.addEventListener('click',()=>dialog('確認取消更新','<p>取消尚未切換的更新。正在替換程式或回復的端點會先完成安全處理，不強制中斷。</p><button class="danger" id="update-cancel-confirm">確認取消</button>')||null));
- document.querySelectorAll('[data-update-cancel]').forEach(b=>b.addEventListener('click',()=>{document.querySelector('#update-cancel-confirm').onclick=async()=>{try{await api('/api/updates/cancel',{job_id:b.dataset.updateCancel});document.querySelector('#dialog').close();await refresh();}catch(e){toast(e.message);}};}));
+ document.querySelectorAll('[data-update-cancel]').forEach(b=>b.addEventListener('click',()=>{
+  dialog('確認取消更新','<p>取消尚未切換的更新。正在替換程式或回復的端點會先完成安全處理，不強制中斷。</p><button class="danger" id="update-cancel-confirm">確認取消</button>');
+  const confirm=document.querySelector('#update-cancel-confirm');
+  confirm.onclick=async()=>{
+   confirm.disabled=true;
+   try{
+    const result=await api('/api/updates/cancel',{job_id:b.dataset.updateCancel});
+    document.querySelector('#dialog').close();
+    if(result.message)toast(result.message);
+    await refresh();
+   }catch(e){toast(e.message);confirm.disabled=false;}
+  };
+ }));
 }

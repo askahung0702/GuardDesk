@@ -287,6 +287,62 @@ class NativeInstallerTest(unittest.TestCase):
         self.assertIn('GUARDDESK_RECOVERY=',str(error.exception))
         self.assertTrue((self.program/'USBControl/GuardDesk.exe').exists())
         self.assertNotIn(json.loads((self.protected.parent/'install-transaction.json').read_text())['phase'],('complete','rolled_back'))
+
+    def test_updater_quarantine_holds_without_starting_old_workers_or_running_restore(self):
+        self.old_install()
+        now = time.time()
+        health = self.ops.health
+        def pending_updater(path, *args):
+            if path.name == 'broker-health.json':
+                (self.program / 'Updater/GuardDesk.exe').unlink()
+                raise ni.InstallObservationError('fixture health missing', {'image_state':'missing'})
+            return health(path, *args)
+        self.ops.health = pending_updater
+        self.ops.install_quarantines = lambda started: [{
+            'role':'updater', 'action':'quarantined', 'record_id':8184, 'event_id':1117,
+        }] if started >= now and not (self.program / 'Updater/GuardDesk.exe').exists() else []
+        with self.assertRaises(ni.NativeInstallFailure) as error:
+            self.run_install()
+        self.assertEqual(error.exception.stage, 'register_tasks')
+        self.assertEqual(usb.diagnostic(1, str(error.exception))['code'], 'security_block')
+        self.assertEqual(error.exception.recovery_failures[0]['defender_quarantines'][0]['record_id'], 8184)
+        self.assertEqual(sum(e[0] == 'start' for e in self.ops.events), 2)
+        self.assertFalse(any(e[0] == 'invoke' and '--restore' in e[1] for e in self.ops.events))
+        self.assertEqual(self.ops.tasks, {})
+        self.assertEqual((self.protected.parent/'offline-queue').read_bytes(), b'preserve queue')
+        self.assertEqual(json.loads(self.protected.read_bytes())['device_id'], self.settings['device_id'])
+        self.assertEqual(json.loads((self.protected.parent/'install-transaction.json').read_text())['phase'], 'security_hold')
+        for name in ('Updater', 'USBControl'):
+            self.assertEqual(len(list(self.program.glob(name+'.install-backup-*'))), 1)
+
+    def test_quarantine_during_native_health_prevents_starting_updater(self):
+        health = self.ops.health
+        quarantine = []
+        def observe_during_health(path, *args):
+            health(path, *args)
+            quarantine.append({'role':'updater', 'action':'quarantined', 'record_id':8184, 'event_id':1117})
+        self.ops.health = observe_during_health
+        self.ops.install_quarantines = lambda started: quarantine
+        with self.assertRaises(ni.NativeInstallFailure) as error:
+            self.run_install()
+        self.assertEqual(usb.diagnostic(1, str(error.exception))['code'], 'security_block')
+        self.assertFalse(any('GuardDesk-AgentUpdater-' in event[1] for event in self.ops.events
+                             if event[0] in ('register', 'start')))
+
+    def test_windows_malware_block_preserves_transaction_even_without_event_log_access(self):
+        self.old_install()
+        invoke = self.ops.invoke
+        def blocked(executable, *args):
+            if '--once' in args:
+                raise ctypes.WinError(225)
+            return invoke(executable, *args)
+        self.ops.invoke = blocked
+        self.ops.install_quarantines = lambda started: []
+        with self.assertRaises(ni.NativeInstallFailure) as error:
+            self.run_install()
+        self.assertEqual(error.exception.recovery_failures, [{'operation':'install_protection_block','winerror':225}])
+        self.assertFalse(any(e[0] == 'start' or e[0] == 'invoke' and '--restore' in e[1] for e in self.ops.events))
+        self.assertEqual(json.loads((self.protected.parent/'install-transaction.json').read_text())['phase'], 'security_hold')
     def test_switch_failure_restores_both_directories(self):
         self.old_install();real=Path.rename
         def failed(source,target):

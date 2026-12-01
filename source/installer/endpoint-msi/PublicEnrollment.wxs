@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <!-- Candidate public data is isolated by version; the runtime reads a separate active policy. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="GuardDeskSetupFolder" Name="GuardDesk Setup">
+        <Directory Id="GuardDeskStandardFolder" Name="standard">
+          <Directory Id="GuardDeskSetupVersionFolder" Name="$(ProductVersion)">
+            <Directory Id="GuardDeskEnrollmentFolder" Name="enrollment" />
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="GuardDeskPublicEnrollment" Directory="GuardDeskEnrollmentFolder">
+      <Component Id="PublicEnrollmentCA" Guid="*">
+        <File Id="EnrollmentCA" Source="$(PublicEnrollmentDir)/GuardDesk-CA.pem" KeyPath="yes" />
+      </Component>
+      <Component Id="PublicEnrollmentPublisher" Guid="*">
+        <File Id="EnrollmentPublisher" Source="$(PublicEnrollmentDir)/publisher.sha256" KeyPath="yes" />
+      </Component>
+      <Component Id="PublicEnrollmentPublisherCertificate" Guid="*">
+        <File Id="EnrollmentPublisherCertificate" Source="$(PublicEnrollmentDir)/GuardDesk-Publisher.cer" KeyPath="yes" />
+      </Component>
+      <Component Id="PublicEnrollmentTrust" Guid="*">
+        <File Id="EnrollmentTrust" Source="$(PublicEnrollmentDir)/enrollment-trust.json" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

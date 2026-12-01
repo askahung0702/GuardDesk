@@ -38,6 +38,110 @@ class MachineFixture(unittest.TestCase):
 
 
 class MachineAgentTest(MachineFixture):
+    def test_center_receipt_bound_to_device_version_session_and_logon(self):
+        from guarddesk import __version__
+        from guarddesk.machine_agent_session import center_heartbeat
+        from guarddesk.policy import agent_policy_wire
+        policy = agent_policy_wire({'version': 9, 'body': copy.deepcopy(DEFAULT_POLICY)})
+        reply = {'server_time': 1720000000.5, 'policy': policy}
+        body = {'inventory': {'agent_version': __version__}}
+        self.router.online_call = Mock(return_value=reply)
+        read = self.router.session_heartbeat_status
+        sid = self.states[1]['sid']
+        with patch('guarddesk.machine_agent.time.monotonic', return_value=500) as clock:
+            self.assertFalse(read(1, sid)['confirmed'])
+            self.assertIs(self.dispatch('/api/agent/heartbeat', body), reply)
+            self.assertEqual(self.router.online_call.call_count, 1)
+            confirmed = read(1, sid)
+            self.assertTrue(confirmed['confirmed'])
+            with patch('guarddesk.machine_agent_windows.request', return_value=confirmed) as local:
+                self.assertTrue(center_heartbeat('a' * 24, __version__))
+                self.assertFalse(center_heartbeat('b' * 24, __version__))
+                self.assertFalse(center_heartbeat('a' * 24, '0.0.0'))
+                self.assertEqual(local.call_args.args, ('/local/heartbeat-status', {}))
+            self.assertFalse(read(2, self.states[2]['sid'])['confirmed'])
+            with self.assertRaises(PermissionError):
+                read(1, self.states[2]['sid'])
+            self.states[1]['logon'] += 1
+            self.assertFalse(read(1, sid)['confirmed'])
+            self.states[1]['logon'] -= 1
+            clock.return_value = 589.9
+            self.assertEqual(read(1, sid)['age_seconds'], 89)
+            clock.return_value = 590.0
+            self.assertFalse(read(1, sid)['confirmed'])
+            self.assertEqual(self.router.online_call.call_count, 1)
+        with patch('guarddesk.machine_agent_windows.request', side_effect=ConnectionError('older service')):
+            self.assertFalse(center_heartbeat('a' * 24, __version__))
+
+    def test_failed_idle_and_invalid_heartbeat_responses_cannot_confirm(self):
+        from guarddesk import __version__
+        from guarddesk.policy import heartbeat_policy
+        packet = {'version': 1, 'body': copy.deepcopy(DEFAULT_POLICY)}
+        reply = {'server_time': 100, 'policy': packet}
+        body = {'inventory': {'agent_version': __version__}}
+        self.router.online_call = Mock(return_value=reply)
+        self.dispatch('/api/agent/heartbeat', body)
+        self.assertTrue(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+        self.dispatch('/api/agent/heartbeat', {'idle_heartbeat': True, 'inventory': {}})
+        self.assertFalse(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+        for answer, request in (({'inventory_required': True, **reply}, body),
+                ({'policy': packet}, body), ({'server_time': float('nan'), 'policy': packet}, body),
+                ({'server_time': 100, 'policy': {'version': 3, 'body': {'invalid': 1}}}, body),
+                ({'server_time': 100, 'policy': heartbeat_policy(2)}, body),
+                (reply, {'inventory': {'agent_version': 'wrong'}}),
+                (reply, {'idle_heartbeat': True, 'inventory': {}})):
+            self.router.online_call = Mock(return_value=answer)
+            self.dispatch('/api/agent/heartbeat', request)
+            self.assertFalse(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+        self.router.online_call = Mock(side_effect=ConnectionError())
+        with self.assertRaises(ConnectionError):
+            self.dispatch('/api/agent/heartbeat', body)
+        self.assertFalse(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+
+    def test_logout_during_heartbeat_cannot_restore_an_old_receipt(self):
+        from guarddesk import __version__
+        def late_reply(path, body):
+            self.router.end_session(1, self.states[1]['logon'])
+            return {'server_time': 100, 'policy': {'version': 1, 'body': copy.deepcopy(DEFAULT_POLICY)}}
+        self.router.online_call = late_reply
+        self.dispatch('/api/agent/heartbeat', {'inventory': {'agent_version': __version__}})
+        self.assertFalse(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+
+    def test_receipt_follows_committed_authenticated_center_heartbeat(self):
+        from guarddesk import __version__
+        from guarddesk.server import APIError, Handler
+        from guarddesk.store import Store, digest
+        store = Store(self.root / 'center.db')
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(store=store)
+        handler.client_address = ('fixture', 0)
+        handler.headers = {'Authorization': 'Bearer fixture'}
+        did = self.agent.config['device_id']
+        with store.connect() as db:
+            db.execute("INSERT INTO devices(id,name,department,token,last_seen) VALUES (?,'fixture','',?,0)",
+                       (did, digest('fixture')))
+
+        def post(path, body):
+            handler.path = path
+            with store.connect() as db:
+                reply, _, _ = handler.route(db, 'POST', path, body)
+            return reply
+
+        self.router.online_call = post
+        body = {'inventory': {'agent_version': __version__}}
+        reply = self.dispatch('/api/agent/heartbeat', body)
+        receipt = self.router.session_heartbeat_status(1, self.states[1]['sid'])
+        self.assertTrue(receipt['confirmed'])
+        self.assertEqual(receipt['server_time'], reply['server_time'])
+        with store.connect() as db:
+            row = db.execute('SELECT last_seen, inventory FROM devices WHERE id=?', (did,)).fetchone()
+            self.assertGreater(row['last_seen'], 0)
+            self.assertEqual(json.loads(row['inventory'])['agent_version'], __version__)
+            db.execute('UPDATE devices SET revoked=1 WHERE id=?', (did,))
+        with self.assertRaises(APIError):
+            self.dispatch('/api/agent/heartbeat', body)
+        self.assertFalse(self.router.session_heartbeat_status(1, self.states[1]['sid'])['confirmed'])
+
     def test_public_status_and_bootstrap_never_disclose_machine_token(self):
         public=self.router.dispatch({'path':'/local/status','body':{}})
         self.assertEqual(public['device_id'],'a'*24)

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from .machine_agent import PIPE, MAX_MESSAGE, MachineChannelUnavailable
+from .machine_agent import HEARTBEAT_STATUS, PIPE, MAX_MESSAGE, MachineChannelUnavailable
 from .windows_abi import StartupInfo, ProcessInformation
 from .native_connector_pipe import _api, _IO, _Security, _client_sid, _ImpersonationFailure
 
@@ -128,7 +128,7 @@ class Listener:
         adv = ctypes.WinDLL('advapi32', use_last_error=True); descriptor = w.LPVOID()
         adv.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [w.LPCWSTR,w.DWORD,ctypes.POINTER(w.LPVOID),w.LPVOID]
         # IU includes local/RDP interactive users. REJECT_REMOTE_CLIENTS below
-        # still rejects SMB pipes. Only /local/status is usable without image auth.
+        # still rejects SMB pipes. Read-only status is available to the installer.
         if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(PIPE_SECURITY,1,ctypes.byref(descriptor),None):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -185,12 +185,18 @@ class Listener:
         request = json.loads(io.operation('read',timeout=5))
         if not isinstance(request,dict):raise ValueError('Invalid request envelope')
         generation=request.pop('generation',None)
-        if request.get('path') not in ('/local/status','/local/bootstrap','/local/remote-bootstrap') and generation!=self.router.generation:
+        if request.get('path') not in ('/local/status','/local/bootstrap','/local/remote-bootstrap',HEARTBEAT_STATUS) and generation!=self.router.generation:
             raise PermissionError('Machine generation changed')
         if generation is not None and generation!=self.router.generation:
             raise PermissionError('Machine generation changed')
         if request == {'path': '/local/status', 'body': {}}:
             result = self.router.dispatch(request)
+        elif request == {'path': HEARTBEAT_STATUS, 'body': {}}:
+            session = w.ULONG()
+            self.api.GetNamedPipeClientSessionId.argtypes = [w.HANDLE, ctypes.POINTER(w.ULONG)]
+            if not self.api.GetNamedPipeClientSessionId(handle, ctypes.byref(session)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            result = self.router.session_heartbeat_status(session.value, _client_sid(self.api, handle))
         else:
             pid = w.ULONG()
             if not self.api.GetNamedPipeClientProcessId(handle,ctypes.byref(pid)):

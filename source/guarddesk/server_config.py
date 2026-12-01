@@ -38,7 +38,8 @@ def load(path):
         return result
     settings = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique)
     required = {'db', 'host', 'port', 'cert', 'key'}
-    if not isinstance(settings, dict) or not required <= set(settings) or set(settings) - required - {'local_console_port','remote_native','remote_endpoint'}:
+    if not isinstance(settings, dict) or not required <= set(settings) or set(settings) - required - {
+            'local_console_port', 'remote_native', 'remote_endpoint', 'domain_enrollment'}:
         raise ValueError('Server 設定需含 db、host、port、cert、key；可另設 local_console_port')
     if not isinstance(settings['host'], str) or not settings['host'].strip():
         raise ValueError('Server host 不正確')
@@ -71,6 +72,9 @@ def check(settings):
 
     tls_context(settings['host'], settings['cert'], settings['key'])
     certificate = x509.load_pem_x509_certificate(settings['cert'].read_bytes())
+    if 'domain_enrollment' in settings:
+        from .domain_enrollment import prepare_policy
+        prepare_policy(settings['domain_enrollment'], settings['cert'])
     now = datetime.datetime.now(datetime.timezone.utc)
     if not certificate.not_valid_before_utc <= now < certificate.not_valid_after_utc:
         raise ValueError('Server TLS 憑證尚未生效或已過期')
@@ -131,8 +135,13 @@ def start(settings):
         from .endpoint_source import inspect
         inspect(endpoint_source)
     split = 'local_console_port' in settings
+    domain_enrollment = None
+    if 'domain_enrollment' in settings:
+        from .domain_enrollment import prepare_policy
+        domain_enrollment = prepare_policy(settings['domain_enrollment'], settings['cert'])
     endpoint = serve(settings['db'], settings['host'], settings['port'], settings['cert'], settings['key'],
-                     surface='agent' if split else 'all',endpoint_source=endpoint_source)
+                     surface='agent' if split else 'all', endpoint_source=endpoint_source,
+                     domain_enrollment=domain_enrollment)
     servers = [endpoint]
     try:
         apply(endpoint,native)

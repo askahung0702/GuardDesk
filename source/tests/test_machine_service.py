@@ -49,6 +49,50 @@ class FullServiceTransactionTest(unittest.TestCase):
         self.assertEqual(self.ops.tasks,prior);self.assertEqual(self.protected.read_bytes(),before)
         self.assertEqual((native/'GuardDesk.exe').read_bytes(),b'owned old native')
 
+class LifecycleDiagnosticTest(unittest.TestCase):
+    def test_failure_report_identifies_each_role_and_operation_after_rollback(self):
+        from guarddesk import usb_install
+        install = ni.install
+        for role in ('native', 'updater'):
+            for method, operation in (('register', 'register'), ('query', 'verify_registration'),
+                                      ('start', 'start'), ('health', 'confirm_health')):
+                with self.subTest(role=role, operation=operation):
+                    case = FullServiceTransactionTest()
+                    try:
+                        case.setUp()
+                        case.prepare()
+                        original = getattr(case.ops, method)
+                        name = ('GuardDesk-USBControl-' if role == 'native' else 'GuardDesk-AgentUpdater-') + case.settings['device_id']
+                        health = 'native-health.json' if role == 'native' else 'broker-health.json'
+
+                        def fail_target(target, *args):
+                            if target != name and not (method == 'health' and target.name == health):
+                                return original(target, *args)
+                            # Real OS errors may name a path or include command arguments.
+                            private = str(case.protected) + ' INTERNAL-FIXTURE-ARG'
+                            if method == 'health':
+                                raise ni.InstallObservationError(private, {'health_state': 'missing', 'pid_validated': False})
+                            raise PermissionError(private)
+
+                        with patch.object(case.ops, method, side_effect=fail_target), patch.object(
+                                ni, 'install', side_effect=lambda config, action, source: install(config, action, source, case.ops)):
+                            report = usb_install.run_native(case.config, 'Install', case.source)
+                        self.assertEqual(usb_install.validate_report(report, 1)['stage'], 'register_tasks')
+                        self.assertNotIn('INTERNAL-FIXTURE-ARG', report['detail'])
+                        self.assertNotIn(str(case.protected), report['detail'])
+                        observation = json.loads(report['detail'].split('GUARDDESK_OBSERVATION=', 1)[1])
+                        self.assertEqual((observation['role'], observation['operation']), (role, operation))
+                        if method == 'health':
+                            self.assertEqual(observation['health_state'], 'missing')
+                        else:
+                            self.assertEqual(observation['error_type'], 'PermissionError')
+                        self.assertEqual(case.ops.tasks, {})
+                        journal = case.protected.parent / 'install-transaction.json'
+                        self.assertEqual(json.loads(journal.read_text())['phase'], 'rolled_back')
+                    finally:
+                        case.doCleanups()
+
+
 class FullServiceBoundaryTest(unittest.TestCase):
     def test_full_heartbeat_preserves_collectors_but_cannot_spoof_native_diagnostics(self):
         from test_remote_native_broker import NativeRouterTest,PEER

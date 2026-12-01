@@ -1,5 +1,5 @@
 """Owned partial migration, registration conflict, and same-identity setup retry."""
-import copy,json,sys,threading
+import copy,json,os,sys,threading,unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -38,6 +38,134 @@ class MigrationResumeTest(MachineFixture):
         with agent.db() as db:db.execute("INSERT INTO state VALUES ('browser_cursor','owned-cursor')")
         target=user/'runtime/machine-agent'/('a'*24)/'1/agent/config.json'
         return user,legacy,agent,target
+
+    def test_bootstrap_trust_conflict_preserves_legacy_and_existing_session(self):
+        user, legacy, old, target = self.fixtures()
+        certificate = legacy.parent/'MIS 內部信任鏈.crt'
+        certificate.write_bytes(b'original public CA')
+        settings = {**old.config, 'ca': str(certificate)}
+        legacy.write_text(json.dumps(settings), encoding='utf-8')
+        packet = self.dispatch('/local/bootstrap', {})
+        packet['ca_pem'] = 'original public CA'
+        session_ca = target.parent/'company-ca.pem'
+        with (patch('guarddesk.desktop_agent.client_root', return_value=user),
+              patch('guarddesk.desktop_agent.stop_running') as stop,
+              patch('guarddesk.browser_host.unregister_owned'),
+              patch('guarddesk.endpoint_setup.remove_autostart_for_config')):
+            for config in (legacy, target):
+                if config == target:
+                    prepare(packet, 1, root=target)
+                    self.assertEqual(session_ca.read_bytes(), certificate.read_bytes())
+                    self.assertEqual(Agent(target).queue_status()['pending'], 1)
+                    stop.reset_mock()
+                files = [legacy, certificate, legacy.with_suffix('.sqlite3')]
+                if config == target:
+                    files.extend([target, target.with_suffix('.sqlite3'), session_ca])
+                before = [file.read_bytes() for file in files]
+                for key, changed in (('device_id','b'*24), ('server','https://different.invalid'),
+                                     ('ca_pem','different public CA'), ('ca_pem',''),
+                                     ('update_key','different public key'), ('update_key',None)):
+                    with self.subTest(config=config.name, location=config.parent.name, field=key, value=changed):
+                        conflict = copy.deepcopy(packet)
+                        if key == 'ca_pem':
+                            conflict[key] = changed
+                        elif changed is None:
+                            del conflict['config'][key]
+                        else:
+                            conflict['config'][key] = changed
+                        with self.assertRaises(ValueError):
+                            prepare(conflict, 1, root=target)
+                        self.assertEqual([file.read_bytes() for file in files], before)
+                        if config == legacy:
+                            self.assertFalse(session_ca.exists())
+                            self.assertFalse(target.exists())
+                        stop.assert_not_called()
+
+    def test_interrupted_ca_publication_is_retryable_before_stopping_legacy(self):
+        user, legacy, old, target = self.fixtures()
+        ca = user/'private certs'/'發行時的中心 CA.crt'
+        ca.parent.mkdir()
+        ca.write_text('public CA', encoding='ascii')
+        relative_ca = str(Path('runtime')/'..'/ca.relative_to(user))
+        legacy.write_text(json.dumps({**old.config, 'ca': relative_ca}), encoding='utf-8')
+        before = legacy.read_bytes(), legacy.with_suffix('.sqlite3').read_bytes()
+        packet = self.dispatch('/local/bootstrap', {})
+        packet['ca_pem'] = 'public CA'
+        with (patch('guarddesk.desktop_agent.client_root', return_value=user),
+              patch('guarddesk.desktop_agent.stop_running') as stop,
+              patch('guarddesk.browser_host.unregister_owned'),
+              patch('guarddesk.endpoint_setup.remove_autostart_for_config')):
+            with patch('guarddesk.machine_agent_session.os.fsync', side_effect=OSError('interrupted write')):
+                with self.assertRaisesRegex(OSError, 'interrupted write'):
+                    prepare(packet, 1, root=target)
+            stop.assert_not_called()
+            self.assertEqual(list(target.parent.iterdir()), [])
+            self.assertEqual((legacy.read_bytes(), legacy.with_suffix('.sqlite3').read_bytes()), before)
+            prepare(packet, 1, root=target)
+            self.assertEqual((target.parent/'company-ca.pem').read_bytes(), ca.read_bytes())
+            self.assertEqual(Agent(target).queue_status()['pending'], 1)
+
+    def test_unpublished_session_ca_is_reused_only_if_bytes_match(self):
+        user, legacy, old, target = self.fixtures()
+        ca = legacy.parent/'GuardDesk-CA.pem'
+        ca.write_bytes(b'original public CA')
+        legacy.write_text(json.dumps({**old.config, 'ca': str(ca)}), encoding='utf-8')
+        packet = self.dispatch('/local/bootstrap', {})
+        packet['ca_pem'] = 'original public CA'
+        target.parent.mkdir(parents=True)
+        orphan = target.parent/'company-ca.pem'
+        orphan.write_bytes(b'other public CA')
+        with (patch('guarddesk.desktop_agent.client_root', return_value=user),
+              patch('guarddesk.desktop_agent.stop_running') as stop,
+              patch('guarddesk.browser_host.unregister_owned'),
+              patch('guarddesk.endpoint_setup.remove_autostart_for_config'),
+              patch('guarddesk.machine_agent_session.os.fsync', side_effect=AssertionError('Already published CA'))):
+            with self.assertRaises(ValueError):
+                prepare(packet, 1, root=target)
+            stop.assert_not_called()
+            self.assertEqual(orphan.read_bytes(), b'other public CA')
+            self.assertFalse(target.exists())
+            orphan.write_bytes(ca.read_bytes())
+            prepare(packet, 1, root=target)
+            self.assertEqual(Agent(target).queue_status()['pending'], 1)
+            self.assertEqual(old.queue_status()['pending'], 1)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows path and drive rules')
+    def test_legacy_ca_rejects_ambiguous_and_remote_paths_before_file_access(self):
+        from guarddesk.machine_agent_session import _check_enrollment
+        user, legacy, old, target = self.fixtures()
+        with (patch('guarddesk.machine_agent_session._check_ca') as read_ca,
+              patch('guarddesk.machine_agent_session.ctypes.WinDLL') as dll):
+            for text in (r'\\server.invalid\share\ca.pem', r'\\?\C:\data\ca.pem', r'\data\ca.pem',
+                         r'Q:ca.pem', r'C:\data\ca.pem:stream', r'C:\data\NUL.crt'):
+                with self.subTest(path=text):
+                    legacy.write_text(json.dumps({**old.config, 'ca': text}), encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        _check_enrollment(legacy, old.config, b'known')
+                    read_ca.assert_not_called()
+                    dll.assert_not_called()
+            legacy.write_text(json.dumps({**old.config, 'ca': r'Q:\data\ca.pem'}), encoding='utf-8')
+            drive = dll.return_value.GetDriveTypeW
+            drive.return_value = 4
+            with self.assertRaises(ValueError):
+                _check_enrollment(legacy, old.config, b'known')
+            drive.assert_called_once_with('Q:' + chr(92))
+            read_ca.assert_not_called()
+
+    def test_ca_path_checks_junction_before_any_part_under_it(self):
+        from types import SimpleNamespace
+        from guarddesk.machine_agent_session import _check_ca
+        link = self.root/'junction'
+        child = link/'inner'/'ca.crt'
+        real_stat = Path.lstat
+        def stat(path):
+            if path == link:
+                return SimpleNamespace(st_mode=0, st_file_attributes=0x400)
+            self.assertNotIn(link, path.parents)
+            return real_stat(path)
+        with patch.object(Path, 'lstat', autospec=True, side_effect=stat):
+            with self.assertRaisesRegex(ValueError, 'Reparse point'):
+                _check_ca(child, b'known')
 
     def test_host_conflict_does_not_strand_verified_queue_and_retry_never_recopies(self):
         user,legacy,old,target=self.fixtures();original=legacy.read_bytes();registry=FakeRegistry()

@@ -112,7 +112,10 @@ def prepare_connection(store, connection, actor, rotate=False):
                 if browser_trust:archive.writestr('browser-trust.json',json.dumps(browser_trust))
                 from .endpoint_package import SETUP
                 archive.writestr('Connect-Endpoint.cmd',SETUP)
-                archive.writestr('README-Connection.txt','這是連線設定包，不含 Agent，不能單獨安裝。請使用 Server 產生的 GuardDesk-Endpoint.zip，或由管理畫面下載「端點安裝包」，完整解壓後執行 Setup-Endpoint.cmd。\n本包包含共用註冊祕密，只交內部授權人員保管；不包含 Server 私鑰或資料庫。停止／更換部署碼會阻止舊包新增註冊，不影響既有端點。\n')
+                manual = ('獨立遠端測試中心的端點安裝 ZIP 請完整解壓後執行 Setup-Endpoint.cmd。'
+                          if trial else '標準管理中心的「下載 Agent 安裝包」提供適用本中心的正式 MSI。')
+                archive.writestr('README-Connection.txt', '這是連線設定包，不含 Agent。' + manual +
+                                 '\n本包包含共用註冊祕密，只交所內授權人員保管。停止或更換部署碼會阻止使用舊碼新增註冊。\n')
         replace_with_retry(temporary,connection)
     except BaseException:
         # Only remove a regular file created by this attempt.

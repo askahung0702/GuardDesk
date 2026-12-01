@@ -1,9 +1,11 @@
 from pathlib import Path
+from contextlib import ExitStack
+from types import SimpleNamespace
 import copy,hashlib,json,os,subprocess,sys,tempfile,unittest,zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from build_management import output_path,build_lock,one_new,Pipeline,passing,legacy_recovery_input
-from management_package import publish,verify_zip,clean_scan,package
+from build_management import output_path,build_lock,one_new,Pipeline,passing,accepted_baseline_package,prerequisites,execute
+from management_package import approved_endpoint_msi,publish,verify_zip,clean_scan,package
 from native_inputs import prepare
 from worktree import digest,webrtc_source
 
@@ -46,19 +48,96 @@ class ManagementBuildTest(unittest.TestCase):
     def test_contradictory_baseline_stops(self):
         (self.root/'DEVELOPMENT-BASELINE.json').write_text('{"accepted_version":"0.4.104","accepted_revision":"001"}')
         with self.assertRaises(ValueError):output_path(self.root,'0.4.106','001')
-    def test_legacy_recovery_uses_sealed_111_after_114_promotion(self):
-        for file,body in [('CURRENT-BASELINE.json',{'version':'0.4.114','revision':'001'}),
-                          ('DEVELOPMENT-BASELINE.json',{'accepted_version':'0.4.114','accepted_revision':'001'})]:
-            (self.root/file).write_text(json.dumps(body))
-        store=self.root/'artifacts';store.mkdir();old=store/'old.zip';old.write_bytes(b'owned 111')
-        pin=digest(old)
-        folder=self.root/'provenance';folder.mkdir()
-        (folder/'release-baseline-0.4.111-20261116.json').write_text(json.dumps({
-            'version':'0.4.111','revision':'001','artifact':{'path':'old.zip','sha256':pin}}))
-        self.assertEqual(output_path(self.root,'0.4.115','001')[1]['version'],'0.4.114')
-        self.assertEqual(legacy_recovery_input(self.root,store),(old,pin))
-        old.write_bytes(b'wrong version')
-        with self.assertRaisesRegex(ValueError,'fixture differs'):legacy_recovery_input(self.root,store)
+
+    def test_component_preflight_needs_no_distribution_archives(self):
+        deps = self.root / 'dependencies'
+        deps.mkdir()
+        for name in ('release-inputs.lock.json', 'native-cache.lock.json'):
+            (deps / name).write_text('{}')
+        program_data = self.root / 'program-data'
+        scanner = program_data / 'Microsoft/Windows Defender/Platform/CurrentVersion/MpCmdRun.exe'
+        scanner.parent.mkdir(parents=True)
+        scanner.touch()
+        args = SimpleNamespace(version='0.4.131', revision='001', artifact_root=None, signing_certificate=None,
+                               reuse_native_from=self.root/'owned-native', components_only=True)
+        with patch.dict(os.environ, {'ProgramData':str(program_data)}), patch('build_management.python'), \
+             patch('build_management.restore') as restore, patch('build_management.prepare') as native, \
+             patch('build_management.accepted_baseline_package') as baseline_package:
+            self.assertIsNone(prerequisites(self.root, args))
+        baseline_package.assert_not_called()
+        restore.assert_called_once()
+        native.assert_called_once()
+        self.assertFalse((self.root/'dist').exists())
+
+    def test_component_build_stops_after_verified_projection_and_never_publishes(self):
+        runtime = self.root / 'runtime'
+        integrated = runtime / 'remote-center-build-001'
+        product = integrated / 'product/GuardDesk'
+        product.mkdir(parents=True)
+        owned = product / 'fixture.txt'
+        owned.write_text('Inert build data')
+        projection = integrated / 'unsigned-endpoint-review-only.zip'
+        with zipfile.ZipFile(projection, 'x') as archive:
+            archive.write(owned, owned.name)
+        receipt = integrated / 'receipt.json'
+        receipt.write_text(json.dumps(dict(passed=True, source_stable=True, version='0.4.131',
+                                          cohort='fixture', source=str(self.root/'source'),
+                                          endpoint_files={owned.name:digest(owned)},
+                                          files={owned.name:{'sha256':digest(owned)}})))
+        deps = self.root / 'dependencies'
+        deps.mkdir()
+        for name in ('release-inputs.lock.json', 'native-cache.lock.json'):
+            (deps / name).write_text('{}')
+        args = SimpleNamespace(version='0.4.131', revision='001', artifact_root=None, signing_certificate=None,
+                               reuse_native_from=runtime/'owned-native', components_only=True)
+
+        def fake_command(pipeline, name, arguments, *unused):
+            if name == 'native-input-validation':
+                (pipeline.run/'native-input-validation.log').write_text(json.dumps({'snapshot':str(runtime/'cohort')}))
+            elif name == 'source-regression':
+                (runtime/'test-results').mkdir()
+                (runtime/'test-results/unit-fixture.json').write_text('{"passed":true,"skipped":0,"tests":200}')
+            elif name == 'runtime-startup':
+                (pipeline.run/'runtime-startup.json').write_text('{"passed":true}')
+
+        with ExitStack() as mocks:
+            mocks.enter_context(patch('build_management.python', return_value=Path(sys.executable)))
+            mocks.enter_context(patch('build_management.stage', return_value=(self.root/'source', {})))
+            mocks.enter_context(patch('build_management.restore', return_value={}))
+            mocks.enter_context(patch('build_management.prepare', return_value=({'service':runtime/'service'}, {})))
+            mocks.enter_context(patch.object(Pipeline, 'command', autospec=True, side_effect=fake_command))
+            mocks.enter_context(patch.object(Pipeline, 'new', return_value=receipt))
+            scanner = mocks.enter_context(patch('build_management.scan', return_value={'passed':True}))
+            release_actions = [mocks.enter_context(patch('build_management.'+name)) for name in
+                               ('accepted_baseline_package', 'package', 'publish')]
+            self.assertEqual(execute(self.root, args), 0)
+        for release_action in release_actions:
+            release_action.assert_not_called()
+        self.assertEqual(scanner.call_args.args[1], [product, projection])
+        result = json.loads(next(runtime.glob('management-build-*/receipt.json')).read_text(encoding='utf-8'))
+        self.assertTrue(result['passed'])
+        self.assertFalse(result['deployable'])
+        self.assertEqual(result['endpoint_projection_sha256'], digest(projection))
+        self.assertFalse((self.root/'dist').exists())
+
+    def test_accepted_baseline_package_follows_promotion_and_ignores_unaccepted_candidate(self):
+        store = self.root/'artifacts'
+        store.mkdir()
+        (store/'candidate-130.zip').write_bytes(b'unaccepted candidate')
+        for accepted in ('0.4.118', '0.4.122'):
+            previous = store/f'accepted-{accepted}.zip'
+            previous.write_bytes(f'owned {accepted}'.encode())
+            record = {'version':accepted, 'revision':'001',
+                      'artifact':{'path':previous.name, 'sha256':digest(previous)}}
+            (self.root/'CURRENT-BASELINE.json').write_text(json.dumps(record))
+            (self.root/'DEVELOPMENT-BASELINE.json').write_text(json.dumps({
+                'accepted_version':accepted, 'accepted_revision':'001',
+                'latest_verified_delivery':{'version':'0.4.125'}}))
+            _, baseline = output_path(self.root, '0.4.131', '001')
+            self.assertEqual(accepted_baseline_package(baseline,store), previous)
+            previous.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError,'baseline package is missing or differs'):
+                accepted_baseline_package(baseline,store)
     def package_fixture(self):
         (self.root/'CURRENT-BASELINE.json').write_text('{"version":"0.4.108","revision":"001"}')
         (self.root/'DEVELOPMENT-BASELINE.json').write_text('{"accepted_version":"0.4.108","accepted_revision":"001"}')
@@ -80,9 +159,149 @@ class ManagementBuildTest(unittest.TestCase):
             candidate,proof=package(self.root,stage,run,receipt,'0.4.111','001',os.environ.copy())
         self.assertEqual(compiler.call_count,1);self.assertTrue(proof['passed'])
         with zipfile.ZipFile(candidate) as archive:
+            self.assertFalse(any(name.lower().endswith('.msi') for name in archive.namelist()))
+            self.assertFalse(any(str(arg).endswith(',manual-endpoint-msi-sha256') for arg in compiler.call_args.args[0]))
             self.assertEqual(json.loads(archive.read('BUILD-INFO.json'))['accepted_baseline'],'0.4.108/001')
             readme=archive.read('README-Management.txt').decode('utf-8-sig')
             self.assertIn('0.4.108/001',readme);self.assertNotIn('0.4.105/001',readme)
+
+    def manual_msi_approval(self, media):
+        return {'version': '0.4.111', 'bytes': media.stat().st_size, 'sha256': digest(media),
+                'server': 'https://manual.example', 'ca_sha256': '1' * 64, 'publisher_sha256': '2' * 64,
+                'update_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='}
+
+    def test_approved_manual_msi_is_outer_only_and_pinned_in_helper(self):
+        from guarddesk import endpoint_msi_release as releases
+        run, receipt, stage = self.package_fixture()
+        media = self.root / 'manual.msi'
+        media.write_bytes(b'inert test data')
+        approval = self.manual_msi_approval(media)
+
+        def compile_owned(args, **kwargs):
+            resources = [arg for arg in args if arg.startswith('/resource:')]
+            self.assertEqual(len(resources), 2)
+            self.assertEqual(resources[1], '/resource:' + str(run / 'manual-endpoint-msi-sha256') + ',manual-endpoint-msi-sha256')
+            self.assertEqual((run / 'manual-endpoint-msi-sha256').read_bytes(), approval['sha256'].encode('ascii'))
+            self.assertNotIn(b'.msi', (run / 'center-files.txt').read_bytes())
+            (run / 'GuardDeskCenterPrepare.exe').write_bytes(b'inert test helper')
+
+        with patch.object(releases, 'APPROVED_RELEASES', (approval,)), \
+                patch('endpoint_msi_contract.verify_package_site') as verify_site, \
+                patch('management_package.subprocess.run', side_effect=compile_owned):
+            candidate, proof = package(self.root, stage, run, receipt, '0.4.111', '001', os.environ.copy(), endpoint_msi=media)
+        verify_site.assert_called_once_with(media, record=approval, publisher_sha256=approval['publisher_sha256'])
+        with zipfile.ZipFile(candidate) as archive:
+            self.assertEqual([name for name in archive.namelist() if name.lower().endswith('.msi')], [releases.PACKAGE_NAME])
+            self.assertEqual(archive.read(releases.PACKAGE_NAME), media.read_bytes())
+            metadata = json.loads(archive.read('BUILD-INFO.json'))['manual_endpoint_msi']
+            self.assertEqual(metadata, proof['manual_endpoint_msi'])
+            self.assertEqual(metadata['sha256'], approval['sha256'])
+            self.assertNotIn(approval['server'].encode(), archive.read('BUILD-INFO.json'))
+            self.assertIn((approval['sha256'] + '  ' + releases.PACKAGE_NAME).encode(), archive.read('SHA256SUMS.txt'))
+
+    def test_unapproved_wrong_version_or_changed_msi_rejected(self):
+        from guarddesk import endpoint_msi_release as releases
+        media = self.root / 'manual.msi'
+        media.write_bytes(b'inert test data')
+        approval = self.manual_msi_approval(media)
+        for records, version in [((), '0.4.130'), ((approval,), '0.4.112'), ((approval, approval), '0.4.111')]:
+            with self.subTest(version=version), patch.object(releases, 'APPROVED_RELEASES', records), self.assertRaises(ValueError):
+                approved_endpoint_msi(media, version)
+        with patch.object(releases, 'APPROVED_RELEASES', (approval,)):
+            for changed in (b'INERT TEST DATA', b'short'):
+                media.write_bytes(changed)
+                with self.assertRaises(ValueError):
+                    approved_endpoint_msi(media, '0.4.111')
+
+    def test_management_zip_contains_exact_same_cohort_downloads_at_package_root(self):
+        from guarddesk import endpoint_msi_release as releases
+
+        run, receipt, stage = self.package_fixture()
+        build = json.loads(receipt.read_bytes())
+        pin = '2' * 64
+        build['signatures'] = {'publisher_sha256': pin}
+        for name in ('GuardDesk.exe', 'GuardDeskAgent.exe', '_internal/GuardDeskMIS.exe', '_internal/GuardDeskService.exe'):
+            executable = receipt.parent / 'product/GuardDesk' / name
+            executable.parent.mkdir(exist_ok=True)
+            executable.write_bytes(b'inert fixture')
+            build['files'][name] = {'sha256': digest(executable)}
+        build.update(endpoint_files={'agent.bin': '1' * 64})
+        receipt.write_text(json.dumps(build), encoding='utf-8')
+        pool = self.root / 'msi-downloads'
+        pool.mkdir()
+        approvals = {}
+        for number in range(2):
+            path = pool / f'{number}'
+            path.mkdir()
+            media = path / 'GuardDesk-Agent-0.4.111-x64.msi'
+            media.write_bytes(f'inert fixture {number}'.encode('ascii'))
+            record = {**self.manual_msi_approval(media), 'grant_sha256': str(number) * 64}
+            approvals[releases.package_name(record)] = media, record
+            (path / 'receipt.json').write_text(json.dumps({'site': record, 'artifact': media.name,
+                                                         'timestamped': True, 'defender': {'passed': True}}))
+
+        def compile_owned(args, **kwargs):
+            self.assertIn('/resource:' + str(run / 'manual-endpoint-msi-downloads') + ',manual-endpoint-msi-downloads', args)
+            self.assertNotIn(b'.msi', (run / 'center-files.txt').read_bytes())
+            (run / 'GuardDeskCenterPrepare.exe').write_bytes(b'inert test helper')
+
+        signer = Mock(publisher=pin, timestamp=True)
+        signer.sign_build_file.return_value = {'tested': True}
+        with patch('build_endpoint_msi.verify_handoff'), patch('endpoint_msi_contract.verify_package_site') as verify, \
+                patch('management_package.subprocess.run', side_effect=compile_owned):
+            candidate, proof = package(self.root, stage, run, receipt, '0.4.111', '001', os.environ.copy(), signer=signer,
+                                       endpoint_msi_pool=pool)
+        self.assertEqual(verify.call_count, 2)
+        for call in verify.call_args_list:
+            self.assertEqual(call.kwargs['runtime_files'], build['endpoint_files'])
+        self.assertEqual(proof['manual_endpoint_msi_downloads']['count'], 2)
+        with zipfile.ZipFile(candidate) as archive:
+            self.assertEqual(json.loads(archive.read(releases.DOWNLOAD_CATALOG)), [row for _, row in approvals.values()])
+            self.assertEqual([name for name in archive.namelist() if name.endswith('.msi')], list(approvals))
+            for name, (artifact, _) in approvals.items():
+                self.assertEqual(archive.read(name), artifact.read_bytes())
+
+    def test_different_artifact_for_same_site_blocks_even_when_file_digest_is_unique(self):
+        from guarddesk import endpoint_msi_release as releases
+        media = self.root / 'manual.msi'
+        media.write_bytes(b'inert test data')
+        approval = self.manual_msi_approval(media)
+        second = {**approval, 'server': 'https://MANUAL.example/', 'bytes': 23, 'sha256': 'b' * 64}
+        with patch.object(releases, 'APPROVED_RELEASES', (approval, second)), self.assertRaises(releases.ManualInstallerError):
+            approved_endpoint_msi(media, approval['version'])
+        second['server'] = 'https://another.example'
+        with patch.object(releases, 'APPROVED_RELEASES', (approval, second)):
+            self.assertEqual(approved_endpoint_msi(media, approval['version']), approval)
+
+    def test_changed_msi_during_packaging_stops_before_passing_receipt(self):
+        from guarddesk import endpoint_msi_release as releases
+        run, receipt, stage = self.package_fixture()
+        media = self.root / 'manual.msi'
+        media.write_bytes(b'inert test data')
+        approval = self.manual_msi_approval(media)
+        def compile_and_replace(*args, **kwargs):
+            (run / 'GuardDeskCenterPrepare.exe').write_bytes(b'inert test helper')
+            media.write_bytes(b'INERT TEST DATA')
+        with patch.object(releases, 'APPROVED_RELEASES', (approval,)), \
+                patch('endpoint_msi_contract.verify_package_site'), \
+                patch('management_package.subprocess.run', side_effect=compile_and_replace):
+            with self.assertRaisesRegex(ValueError, 'approved release digest'):
+                package(self.root, stage, run, receipt, '0.4.111', '001', os.environ.copy(), endpoint_msi=media)
+        self.assertFalse((run / 'package.json').exists())
+
+    def test_site_verification_failure_stops_packaging_before_compilation(self):
+        from guarddesk import endpoint_msi_release as releases
+        run, receipt, stage = self.package_fixture()
+        media = self.root / 'manual.msi'
+        media.write_bytes(b'inert test data')
+        record = self.manual_msi_approval(media)
+        with patch.object(releases, 'APPROVED_RELEASES', (record,)), \
+                patch('endpoint_msi_contract.verify_package_site', side_effect=ValueError('site mismatch')), \
+                patch('management_package.subprocess.run') as compiler:
+            with self.assertRaisesRegex(ValueError, 'site mismatch'):
+                package(self.root, stage, run, receipt, record['version'], '001', os.environ.copy(), endpoint_msi=media)
+        compiler.assert_not_called()
+        self.assertFalse(list(run.glob('*.zip')))
     def test_packaging_rechecks_baseline_contract_before_compiler(self):
         run,receipt,stage=self.package_fixture()
         (self.root/'CURRENT-BASELINE.json').write_text('{"version":"0.4.109","revision":"001"}')

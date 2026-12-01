@@ -18,6 +18,7 @@ MAX_CANCEL=1000
 FILTERS={'all','not_updated','pending','waiting','running','completed','failed','cancelled','expired'}
 ACTIVE="('downloading','verifying','applying','restarting')"
 ACCOUNTS="CASE WHEN json_type(d.inventory,'$.user_accounts')='array' THEN json_extract(d.inventory,'$.user_accounts') ELSE '[]' END"
+NOT_RETIRED='NOT EXISTS (SELECT 1 FROM endpoint_purges p WHERE p.device_id=j.device_id)'
 
 
 def waiting(alias='j'):
@@ -73,7 +74,8 @@ def conditions(f,now):
 def job_source(f,now):
     prefix,clauses,args=conditions(f,now)
     source=' FROM update_jobs j JOIN devices d ON d.id=j.device_id JOIN update_releases r ON r.id=j.release_id'
-    where=' WHERE '+' AND '.join(clauses) if clauses else ' WHERE 1=1'
+    clauses.append(NOT_RETIRED)
+    where=' WHERE '+' AND '.join(clauses)
     return prefix,source,where,args
 
 
@@ -155,7 +157,7 @@ def cancel_waiting(db,user,body):
     if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
     now=time.time();cancelled=[]
     for jid in ids:
-        row=db.execute('SELECT j.device_id FROM update_jobs j WHERE j.id=:id AND ('+cancellable()+')',{'id':jid,'now':now}).fetchone()
+        row=db.execute('SELECT j.device_id FROM update_jobs j WHERE j.id=:id AND '+NOT_RETIRED+' AND ('+cancellable()+')',{'id':jid,'now':now}).fetchone()
         if not row:continue
         changed=db.execute("UPDATE update_jobs SET status='cancelled' WHERE id=? AND status IN ('pending','reserved')",(jid,)).rowcount
         if changed:

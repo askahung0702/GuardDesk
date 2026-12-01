@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .update_packages import plain
@@ -61,7 +62,7 @@ def _load(path):
     return data
 
 
-def _has_target(fields, target):
+def _resources(fields):
     # Defender can include file, process and registry resources in one Path.
     # Compare the entire file resource; an occurrence in Process Name or a
     # same-named file elsewhere cannot establish which file Defender acted on.
@@ -71,10 +72,12 @@ def _has_target(fields, target):
             path = resource.strip()
             if path[:5].lower() == 'file:':
                 path = path[5:].lstrip().removeprefix('_')
-            path = path.removeprefix('\\\\?\\')
-            if ntpath.normcase(path) == target:
-                return True
-    return False
+            if path:
+                yield ntpath.normcase(path.removeprefix('\\\\?\\'))
+
+
+def _has_target(fields, target):
+    return target in _resources(fields)
 
 
 def _number(value):
@@ -83,6 +86,53 @@ def _number(value):
     if re.fullmatch(r'0[xX][0-9a-fA-F]{1,8}', value):
         return int(value, 16)
     return None
+
+
+def install_failure_observations(started, *, ended=None):
+    """Read only this attempt, independent of either installed worker. Never open flagged files."""
+    from .update_native import folder
+    try:
+        ended = time.time() if ended is None else ended
+        if not 0 < started <= ended:
+            raise ValueError('Clock changed during installation')
+        program = folder(38)
+        roles = {ntpath.normcase(str(program / subdir / 'GuardDesk.exe')): role
+                 for subdir, role in [('Updater', 'updater'), ('USBControl', 'native_worker')]}
+        # A bounded reverse query favors the latest actions when the channel is busy.
+        since, until = [datetime.fromtimestamp(t, timezone.utc).isoformat(timespec='microseconds').replace('+00:00','Z')
+                        for t in (started, ended)]
+        query = (f"*[System[Provider[@Name='{PROVIDER}'] and (EventID=1116 or EventID=1117) "
+                 f"and TimeCreated[@SystemTime>='{since}' and @SystemTime<='{until}']]]")
+        limit = 64
+        records = EventLog(CHANNEL, (1116, 1117)).read(query, limit=limit+1, reverse=True)
+        latest = {}
+        for row in records[:limit]:
+            event = row['event_id']
+            if event not in (1116, 1117) or not started <= row['occurred'] <= ended:
+                continue
+            fields = {name.replace(' ', '').casefold(): value for name, value in row['data'].items()
+                      if isinstance(name, str) and isinstance(value, str)}
+            if event == 1117 and (_number(fields.get('actionid','')) != 2 or _number(fields.get('errorcode','')) != 0):
+                continue
+            resources = set(_resources(fields))
+            for path in roles.keys() & resources:
+                key = (roles[path], event)
+                if key in latest:
+                    continue
+                entry = {'role':roles[path], 'action':'quarantined' if event == 1117 else 'detected',
+                         'event_id':event, 'record_id':row['record_id'],
+                         'time_utc':datetime.fromtimestamp(row['occurred'], timezone.utc).isoformat()}
+                # A generic hash or a hash on a multi-resource action cannot identify this file.
+                hashes = {value.lower() for name, value in fields.items() if name in ('filesha256', 'filesha-256')}
+                if len(resources) == 1 and len(hashes) == 1:
+                    value = hashes.pop()
+                    if re.fullmatch('[0-9a-f]{64}', value):
+                        entry['event_file_sha256'] = value
+                latest[key] = entry
+        return {'read_status':'partial' if len(records) > limit else 'ok',
+                'events':sorted(latest.values(), key=lambda item:(item['record_id'],item['role']))}
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, ET.ParseError):
+        return {'read_status':'unavailable', 'events':[]}
 
 
 def _observe(state, record, target):

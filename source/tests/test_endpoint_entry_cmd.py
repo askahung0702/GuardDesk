@@ -75,6 +75,18 @@ class EndpointEntryCmdTest(unittest.TestCase):
             root=self.fixture(raw);code,output=self.run_entry(root,code=17)
             self.assertEqual(code,17);self.assertIn(b'ExitCode=17',output)
 
+    def test_local_install_waiting_for_center_retains_exit_code_and_message(self):
+        query = b'"%__APPDIR__%whoami.exe" /groups /fo csv /nh'
+        for label, raw in (('setup', SETUP), ('upgrade', UPGRADE)):
+            with self.subTest(entry=label):
+                entry = raw.replace(query, b'echo "fixture","Label","S-1-16-8192",""')
+                code, output = self.run_entry(self.fixture(entry), code=3)
+                self.assertEqual(code, 3)
+                self.assertIn(b'ExitCode=3', output)
+                self.assertIn(b'Installed locally.', output)
+                self.assertIn(b'Agent heartbeat from the management center', output)
+                self.assertNotIn(b'Setup incomplete', output)
+
     def test_connection_only_directory_is_rejected_without_creating_runtime(self):
         root=self.root/'只有連線';root.mkdir();(root/'endpoint-connection.json').write_text('{}')
         (root/'Entry.cmd').write_bytes(UPGRADE)

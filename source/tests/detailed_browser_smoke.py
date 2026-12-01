@@ -11,7 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from guarddesk.server import serve
 from guarddesk.store import Store
 from guarddesk.agent import Agent,enroll,private_write
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 def main():
@@ -55,27 +55,27 @@ def main():
                 def login(page,name,login_password=password):
                     page.goto(url);page.locator('[name=username]').fill(name);page.locator('[name=password]').fill(login_password);page.locator('#login-form button').click();page.locator('#shell').wait_for(state='visible')
                 login(page,'test-admin')
-                with page.expect_download(timeout=60000) as download:
-                    page.locator('[data-action=endpoint-package]').click()
-                downloaded=scratch/'download.zip';download.value.save_as(downloaded)
-                with zipfile.ZipFile(downloaded) as bundle:
-                    assert 'Setup-Endpoint.cmd' in bundle.namelist() and 'GuardDesk/GuardDeskAgent.exe' in bundle.namelist()
-                    assert 'token' not in json.loads(bundle.read('endpoint-connection.json'))
-                    assert not any('runtime' in name.split('/') or name.endswith('.key') for name in bundle.namelist())
+                # This center has a connection bundle but no approved Agent MSI.
+                with page.expect_response('**/api/endpoint-package') as requested:
+                    page.get_by_role('button', name='下載 Agent 安裝檔（MSI）').click()
+                assert requested.value.status == 409
+                expect(page.locator('#toast')).to_have_text(requested.value.json()['error'])
                 page.locator('[data-action=deployment-settings]').click();page.get_by_role('heading',name='共用部署碼管理',exact=True).wait_for()
-                assert '不必輸入註冊碼或 IP' in page.locator('#dialog-content').inner_text()
+                assert '部署資料由 MIS 提供' in page.locator('#dialog-content').inner_text()
                 assert page.locator('#dialog-content input').count()==0
-                original_code=json.loads(zipfile.ZipFile(downloaded).read('endpoint-connection.json'))['deployment_code']
+                page.locator('[data-action=deployment-confirm][data-kind=rotate]').click()
+                page.locator('[data-action=deployment-apply]').click();page.get_by_text('狀態：已啟用',exact=False).wait_for()
+                with zipfile.ZipFile(scratch/'Endpoint-Connection.zip') as bundle:
+                    original_code=json.loads(bundle.read('endpoint-connection.json'))['deployment_code']
                 assert original_code not in page.locator('#dialog-content').inner_text()
                 page.screenshot(path=str(root/'evidence/shared-deployment-0.4.10.png'),full_page=True)
                 page.locator('[data-action=deployment-confirm][data-kind=revoke]').click()
-                page.locator('[data-action=deployment-apply]').click();page.get_by_text('狀態：已停用，請重新產生後下載新版安裝包',exact=False).wait_for()
+                page.locator('[data-action=deployment-apply]').click();page.get_by_text('狀態：已停用',exact=False).wait_for()
                 page.locator('[data-action=deployment-confirm][data-kind=rotate]').click()
                 page.locator('[data-action=deployment-apply]').click();page.get_by_text('狀態：已啟用',exact=False).wait_for()
                 page.locator('#close-dialog').click()
-                with page.expect_download(timeout=60000) as replacement:page.locator('[data-action=endpoint-package]').click()
-                new_download=scratch/'new-package.zip';replacement.value.save_as(new_download)
-                with zipfile.ZipFile(new_download) as bundle:assert json.loads(bundle.read('endpoint-connection.json'))['deployment_code']!=original_code
+                with zipfile.ZipFile(scratch/'Endpoint-Connection.zip') as bundle:
+                    assert json.loads(bundle.read('endpoint-connection.json'))['deployment_code'] != original_code
                 page.locator('nav [data-page=audit]').click();page.get_by_role('heading',name='詳細日誌').wait_for()
                 page.locator('[data-audit-category=web]').click();page.get_by_text('測試報表 <安全輸出>',exact=True).wait_for()
                 page.clock.install()

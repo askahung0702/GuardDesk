@@ -57,6 +57,27 @@ def rows(dll,db,sql,columns,limit=100000):
         raise ValueError('MSI table exceeds bounded metadata limit')
 
 
+def read_binary(path, name, limit):
+    import re
+
+    if not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', name):
+        raise ValueError('Invalid MSI binary identifier')
+    dll = api()
+    read = dll.MsiRecordReadStream
+    read.argtypes = [w.UINT, w.UINT, ctypes.POINTER(ctypes.c_char), ctypes.POINTER(w.DWORD)]
+    read.restype = w.UINT
+    with handle(dll, dll.MsiOpenDatabaseW, str(path), None) as db:
+        with handle(dll, dll.MsiDatabaseOpenViewW, db, f"SELECT `Data` FROM `Binary` WHERE `Name`='{name}'") as view:
+            check(dll.MsiViewExecute(view, 0))
+            with handle(dll, dll.MsiViewFetch, view) as row:
+                data = ctypes.create_string_buffer(limit + 1)
+                size = w.DWORD(len(data))
+                check(read(row, 1, data, ctypes.byref(size)))
+                if size.value > limit:
+                    raise ValueError('MSI binary exceeds input limit')
+                return data.raw[:size.value]
+
+
 def inspect(path):
     # Renaming EXE/MSP/MST is insufficient: actual MSI tables and summary required.
     if path.suffix.lower()!='.msi':raise ValueError('Only .msi packages are supported')

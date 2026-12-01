@@ -61,6 +61,10 @@ assert.match(summary, /主程式已被 Defender 隔離/);
 assert.match(summary, /主程式已還原，等待服務與心跳恢復/);
 assert.equal(ctx.status(data[5], true).includes('Defender'), false);
 assert.match(ctx.status({status:'online'}), /上線/);
+const newlyEnrolled = {...device('new', 'offline', null), status:'offline', last_seen:0, last_contact:0};
+const enrolledRow = ctx.deviceTable([newlyEnrolled]);
+assert.match(enrolledRow, /<td>尚未回報<\/td>/);
+assert.doesNotMatch(enrolledRow, /1970/);
 
 const fleetRequests = [];
 ctx.api = async url => {

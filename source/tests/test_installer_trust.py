@@ -38,6 +38,38 @@ class InstallerTrustTest(unittest.TestCase):
                          [self.fixed, self.policy/'publisher.sha256'])
         self.signer.assert_called_once_with(self.fixed,certificate_sha256=True)
 
+    def test_trust_diagnostics_identify_the_failed_check_without_disclosing_private_paths(self):
+        from guarddesk.native_browser_identity import IdentityError, protected_browser_image
+
+        missing = ctypes.WinError(2)
+        missing.filename = 'private-path-must-not-be-printed'
+        for missing_file in (self.fixed, self.policy / 'publisher.sha256'):
+            with self.subTest(missing=missing_file.name):
+                def descriptor(path):
+                    if path == missing_file:
+                        raise missing
+                    return ('S-1-5-18', [])
+
+                self.security.descriptor.side_effect = descriptor
+                self.acl.side_effect = protected_browser_image
+                with self.assertRaises(PermissionError) as failure:
+                    trust.trusted_bootstrap()
+                message = str(failure.exception)
+                self.assertIn('GUARDDESK_STAGE=installer_trust', message)
+                self.assertIn('找不到', message)
+                self.assertIn(missing_file.name, message)
+                self.assertNotIn('private-path', message)
+                self.signer.assert_not_called()
+        self.security.descriptor.side_effect = None
+        self.acl.side_effect = None
+        self.signer.side_effect = IdentityError('signature_not_trusted', native_code=0x800B0109)
+        with self.assertRaisesRegex(PermissionError, 'Windows 驗章代碼 0x800B0109'):
+            trust.trusted_bootstrap()
+        self.signer.side_effect = None
+        self.signer.return_value = '00' * 32
+        with self.assertRaisesRegex(PermissionError, '核准的發行者指紋'):
+            trust.trusted_bootstrap()
+
     def test_system_probe_start_and_rollback_reject_wrong_service_publisher(self):
         from guarddesk import update_native, updater_refresh
         program = self.config.parent
@@ -112,6 +144,26 @@ class InstallerTrustTest(unittest.TestCase):
     def test_user_can_create_sibling_directory_is_rejected_before_uac(self):
         self.security.descriptor.return_value = ('S-1-5-18', [(0,0,4,'S-1-5-32-545')])
         with self.assertRaisesRegex(PermissionError,'installer_trust'):trust.trusted_bootstrap()
+        self.signer.assert_not_called()
+
+    def test_msi_setup_directory_allows_trustedinstaller_write_with_system_owner(self):
+        from guarddesk.source_permissions import ADMINISTRATORS, SYSTEM, TRUSTED_INSTALLER
+
+        # The LAB01 MSI directories are SYSTEM-owned and inherit Windows maintenance access.
+        full_control = 0x1f01ff
+        self.security.descriptor.return_value = (SYSTEM, [
+            (0, 0, full_control, SYSTEM), (0, 0, full_control, ADMINISTRATORS),
+            (0, 0, full_control, TRUSTED_INSTALLER), (0, 0, 0x1200a9, 'S-1-5-32-545'),
+        ])
+        self.assertEqual(trust.trusted_bootstrap(), self.fixed)
+        self.signer.assert_called_once_with(self.fixed, certificate_sha256=True)
+
+    def test_msi_setup_directory_still_requires_system_or_administrators_owner(self):
+        from guarddesk.source_permissions import TRUSTED_INSTALLER
+
+        self.security.descriptor.return_value = (TRUSTED_INSTALLER, [])
+        with self.assertRaisesRegex(PermissionError, 'installer_trust'):
+            trust.trusted_bootstrap()
         self.signer.assert_not_called()
 
     def test_reject_untrusted_helper_before_config_or_machine_operations(self):

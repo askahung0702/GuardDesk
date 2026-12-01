@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 import sqlite3
 import secrets
+import stat
 import sys
+import tempfile
 import threading
 import time
 from contextlib import closing
@@ -44,6 +46,82 @@ def cleanup_status(value):
     return result
 
 
+def _check_ca(path, expected):
+    # Historical CLI enrollments can point to an arbitrary local certificate.
+    # Check every ancestor before probing its children, including the leaf.
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('Reparse point in existing enrollment CA path')
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('Existing enrollment requires a regular local CA file')
+    with path.open('rb') as stream:
+        if stream.read(65537) != expected:
+            raise ValueError('Existing center CA differs; preserve enrollment')
+
+
+def _check_enrollment(config, settings, raw):
+    from .endpoint_files import plain
+    plain(config)
+    previous = json.loads(config.read_text(encoding='utf-8'))
+    if not isinstance(previous, dict) or any(previous.get(k) != settings[k] for k in ('device_id', 'server')):
+        raise ValueError('Existing enrollment identity conflict; retain outbox')
+    if previous.get('update_key') and previous['update_key'] != settings.get('update_key'):
+        raise ValueError('Existing update signer differs; preserve enrollment')
+    configured_ca = previous.get('ca')
+    if configured_ca is not None and not isinstance(configured_ca, str):
+        raise ValueError('Invalid CA in existing enrollment')
+    if configured_ca:
+        # Resolve historical ZIP-relative paths as the native installer does.
+        certificate = Path(configured_ca)
+        if os.name == 'nt':
+            import ntpath
+            if (ntpath.isreserved(configured_ca) or certificate.anchor
+                    and (not certificate.is_absolute() or not re.fullmatch('[a-zA-Z]:', certificate.drive))):
+                raise ValueError('Existing enrollment requires an unambiguous local CA path')
+        if not certificate.is_absolute():
+            certificate = config.parent.parent.parent / certificate
+        certificate = Path(os.path.normpath(certificate))
+        if os.name == 'nt':
+            get_drive = ctypes.WinDLL('kernel32').GetDriveTypeW
+            get_drive.argtypes, get_drive.restype = [w.LPCWSTR], w.UINT
+            # Removable, fixed, CD-ROM and RAM disks are local. A mapped
+            # network drive is rejected before stat/open touches any file.
+            if not re.fullmatch('[a-zA-Z]:', certificate.drive) or get_drive(certificate.anchor) not in (2, 3, 5, 6):
+                raise ValueError('Existing enrollment requires a local CA volume')
+        _check_ca(certificate, raw)
+    elif raw:
+        raise ValueError('Existing enrollment uses system trust; CA change requires review')
+    return previous
+
+
+def _publish_ca(path, raw):
+    from .endpoint_files import plain
+    plain(path)
+    if path.exists():
+        _check_ca(path, raw)
+        return
+    if not raw:
+        return
+    # Write completely before publication. An interrupted first run may leave
+    # an identical CA without a config; retries verify it without replacement.
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, prefix='company-ca-', suffix='.tmp', delete=False)
+    try:
+        with temporary:
+            temporary.write(raw)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        try:
+            if os.name == 'nt':
+                os.rename(temporary.name, path)  # Windows rename refuses an existing destination.
+            else:
+                os.link(temporary.name, path)
+        except FileExistsError:
+            _check_ca(path, raw)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
+
+
 def prepare(bootstrap, session, root=None):
     from .endpoint_files import plain, save
     from .endpoint_files import secure_directory
@@ -63,23 +141,21 @@ def prepare(bootstrap, session, root=None):
     for parent in reversed(missing): secure_directory(parent)
     ca=base/'company-ca.pem';raw=bootstrap['ca_pem'].encode('ascii')
     if len(raw)>65536 or b'PRIVATE KEY' in raw: raise ValueError('Invalid public CA')
-    plain(ca);ca.write_bytes(raw)
-    watch=base/'unused-watch';plain(watch)
-    if not watch.exists(): secure_directory(watch)
     legacy=client_root()/'runtime/agent/config.json'
     cleanup={}
-    if target.exists():
-        previous=json.loads(target.read_text(encoding='utf-8'))
-        if previous.get('device_id')!=did or previous.get('server')!=settings['server']:
-            raise ValueError('Existing session identity conflict; retain outbox')
+    existing_session = target.exists()
+    migrate = not existing_session and legacy.exists()
+    if existing_session:
+        previous = _check_enrollment(target, settings, raw)
         cleanup=cleanup_status(previous.get('legacy_cleanup'))
-    elif legacy.exists():
-        plain(legacy)
-        previous=json.loads(legacy.read_text(encoding='utf-8'))
-        if previous.get('device_id')!=did or previous.get('server')!=settings['server']:
-            raise ValueError('Existing per-user enrollment conflict; MIS review required')
+    elif migrate:
+        previous = _check_enrollment(legacy, settings, raw)
         if previous.get('proxy_enabled') or (legacy.parent/'windows/installed.json').exists():
             raise OSError('Legacy proxy/SACL controls require MIS migration; preserve old Agent')
+    _publish_ca(ca, raw)
+    watch=base/'unused-watch';plain(watch)
+    if not watch.exists(): secure_directory(watch)
+    if migrate:
         from .desktop_agent import stop_running
         stop_running(legacy)
         # Preserve originals for rollback, never empty the old queue.
@@ -229,3 +305,18 @@ def discover(timeout=.5):
         if installed_image().exists() and not (client_root()/'runtime/agent/config.json').exists():
             raise OSError('此電腦已有受保護元件，但尚未取得全機身分；請 MIS 修復原安裝，不重新註冊')
         return None
+
+
+def center_heartbeat(device_id, version, timeout=1):
+    """Read the local SYSTEM coordinator's receipt without sending an extra heartbeat."""
+    from .machine_agent import HEARTBEAT_STATUS
+    from .machine_agent_windows import request
+    from .policy_progress import ONLINE_SECONDS
+    try:
+        reply = request(HEARTBEAT_STATUS, {}, timeout=timeout)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(reply, dict) and reply.get('confirmed') is True
+            and reply.get('device_id') == device_id and reply.get('version') == version
+            and type(reply.get('age_seconds')) is int and 0 <= reply['age_seconds'] < ONLINE_SECONDS
+            and type(reply.get('server_time')) in (int, float) and 0 < reply['server_time'] < 2**53)

@@ -115,7 +115,7 @@ def main():
                 page.locator('#browser-publication-create [name=confirm_company_identity]').check()
                 page.locator('#browser-publication-create button').click()
                 expect(page.locator('[data-publication-state]')).to_contain_text('已發布',timeout=15000)
-                expect(page.locator('[data-publication-state]')).to_contain_text('請重新下載端點安裝包')
+                expect(page.locator('[data-publication-state]')).to_contain_text('請在端點核對瀏覽器 HTTPS 信任')
                 assert (case.root/'BrowserSigner/extension-signing.pem').is_file()
                 page.screenshot(path=str(ROOT/f'evidence/browser-publication-{__version__}.png'))
                 page.locator('#close-dialog').click()

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <DirectoryRef Id="GuardDeskSetupVersionFolder">
+      <Directory Id="GuardDeskMediaFolder" Name="media">
+        <Directory Id="GuardDeskInstallFolder" Name="GuardDesk" />
+      </Directory>
+    </DirectoryRef>
+    <ComponentGroup Id="GuardDeskEnrollmentMedia">
+      <Component Id="GuardDeskSetupEntry" Directory="GuardDeskSetupVersionFolder" Guid="*" Permanent="yes" NeverOverwrite="yes">
+        <File Id="SignedSetup" Source="$(MediaSetup)" Name="GuardDeskSetup.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskActivePublisher" Directory="GuardDeskSetupFolder" Guid="*" Permanent="yes" NeverOverwrite="yes">
+        <File Id="ActivePublisher" Source="$(PublicEnrollmentDir)/publisher.sha256" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskActiveEnrollment" Directory="GuardDeskSetupFolder" Guid="*" Permanent="yes" NeverOverwrite="yes">
+        <File Id="ActiveEnrollment" Source="$(PublicEnrollmentDir)/enrollment-trust.json" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskMediaCA" Directory="GuardDeskMediaFolder" Guid="*">
+        <File Id="MediaCA" Source="$(PublicEnrollmentDir)/GuardDesk-CA.pem" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskMediaUpdate" Directory="GuardDeskMediaFolder" Guid="*">
+        <File Id="MediaUpdate" Source="$(MediaData)/update-trust.json" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskMediaManifest" Directory="GuardDeskMediaFolder" Guid="*">
+        <File Id="MediaManifest" Source="$(MediaData)/endpoint-files.json" KeyPath="yes" />
+      </Component>
+      <Component Id="GuardDeskMediaConnection" Directory="GuardDeskMediaFolder" Guid="*">
+        <File Id="MediaConnection" Source="$(MediaData)/endpoint-connection.json" KeyPath="yes" />
+      </Component>
+      <?ifdef DomainEnrollment ?>
+        <Component Id="GuardDeskDomainEnrollment" Directory="GuardDeskMediaFolder" Guid="*">
+          <File Id="MediaDomainEnrollment" Source="$(MediaData)/domain-enrollment.json" KeyPath="yes" />
+        </Component>
+      <?endif?>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
