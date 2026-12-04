@@ -184,7 +184,7 @@ def package(root,stage,run,receipt,version,revision,env,signer=None,*,endpoint_m
 全新Server依中文精靈設定資料目錄、Server位址及管理帳號；不帶真實憑證或帳密。
 既有中心升級須停止原中心、依維護流程保留資料及設定，完整更新程式目錄，
 沿用原資料目錄的 Start-Management.cmd。不要重新初始化資料或端點身分。
-標準中心以 MSI 提供 Agent 手動下載。{('本包已包含核准的 Agent MSI。' if manual_release else '本包未附核准的 Agent MSI。')}
+標準中心以 MSI 提供 Agent 手動下載。{('本包已包含核准的 Agent MSI。' if manual_release or downloads else '本包未附核准的 Agent MSI。')}
 已安裝端點使用 Agent 集中更新。MIS 工具可由中心另行下載。
 原生遠端、服務、授權與cohort必須整套匹配，不能單換DLL。
 

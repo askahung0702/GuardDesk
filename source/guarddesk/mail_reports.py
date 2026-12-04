@@ -106,7 +106,7 @@ def protect(value, decrypt=False):
 def catalog(db):
     body, revision, secret = config(db)
     source = 'environment' if os.environ.get(SECRET_ENV) else 'dpapi' if secret else 'missing'
-    jobs = [dict(r) for r in db.execute('SELECT id,day,kind,state,created,updated,actor,result FROM mail_report_jobs ORDER BY created DESC LIMIT 50')]
+    jobs = [dict(r) for r in db.execute("SELECT id,day,kind,state,created,updated,actor,result FROM mail_report_jobs WHERE kind<>'storage' ORDER BY created DESC LIMIT 50")]
     for row in jobs: row['result'] = json.loads(row['result'])
     return {'body': body, 'revision': revision, 'secret_source': source, 'jobs': jobs, 'timezone': 'Asia/Taipei'}
 
@@ -276,6 +276,10 @@ def send(body, access_token, data, images):
         'body': {'contentType': 'Text', 'content': '報表日期：'+data['day']+'（台北時間）\n每日檔案異動總表請見附件 '+filename+'。\n請下載後以瀏覽器開啟；圖表已內嵌，可離線查看。'},
         'toRecipients': [{'emailAddress': {'address': x}} for x in body['recipients']],
         'attachments': [{'@odata.type': '#microsoft.graph.fileAttachment', 'name': filename, 'contentType': 'text/html', 'isInline': False, 'contentBytes': base64.b64encode(document).decode('ascii')}]}
+    send_message(body, access_token, message)
+
+
+def send_message(body, access_token, message):
     raw = canonical({'message': message, 'saveToSentItems': True}).encode('utf-8')
     if len(raw) > 2800000: raise MailFailure('failed', '郵件超過 2.8 MB 上限，尚未呼叫寄信 API')
     try:
@@ -305,12 +309,15 @@ class MailWorker:
         if self.thread.is_alive(): self.thread.join(2)
 
     def schedule(self, now):
+        from .audit_retention import sample_volume, schedule_alert
         local = dt.datetime.fromtimestamp(now, TAIPEI)
+        free_bytes = sample_volume(self.store.path)
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            body, revision, _ = config(db)
+            body, revision, encrypted = config(db)
+            schedule_alert(db, body, revision, bool(encrypted or os.environ.get(SECRET_ENV)), now, free_bytes)
             # Metadata-only bounded retention, never removes source audit records.
-            db.execute("DELETE FROM mail_report_jobs WHERE id IN (SELECT id FROM mail_report_jobs WHERE created<? AND state NOT IN ('queued','preparing','sending') ORDER BY created LIMIT 100)", (now-90*86400,))
+            db.execute("DELETE FROM mail_report_jobs WHERE id IN (SELECT id FROM mail_report_jobs WHERE created<? AND id<>(SELECT job_id FROM storage_alert WHERE id=1) AND state NOT IN ('queued','preparing','sending') ORDER BY created LIMIT 100)", (now-90*86400,))
             if not body['enabled'] or local.strftime('%H:%M') < body['time']: return
             day = (local.date()-dt.timedelta(days=1)).isoformat()
             db.execute('INSERT OR IGNORE INTO mail_report_jobs(id,dedupe,day,kind,state,revision,created,updated,actor) VALUES(?,?,?,?,?,?,?,?,?)', (secrets.token_hex(16), 'daily:'+day, day, 'daily', 'queued', revision, now, now, 'daily-scheduler'))
@@ -325,38 +332,51 @@ class MailWorker:
             Store.event(db, 'console', 'mail_report.'+state, 'info' if state=='accepted' else 'warning', {'job_id': job['id'], 'day': job['day'], 'message': message})
 
     def process(self, now=None):
-        now = time.time() if now is None else now
-        self.schedule(now)
+        from .audit_retention import alert_message
+        scheduled_at = time.time() if now is None else now
+        self.schedule(scheduled_at)
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT 1 FROM mail_report_jobs WHERE state IN ('preparing','sending') LIMIT 1").fetchone(): return False
             row = db.execute("SELECT * FROM mail_report_jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
             if not row: return False
             job = dict(row); body, revision, encrypted = config(db)
-            today = dt.datetime.fromtimestamp(now, TAIPEI).date()
+            storage = job['kind'] == 'storage'
+            today = dt.datetime.fromtimestamp(scheduled_at, TAIPEI).date()
             if job['revision'] != revision or (job['kind']=='daily' and (not body['enabled'] or job['day'] != (today-dt.timedelta(days=1)).isoformat())):
-                db.execute("UPDATE mail_report_jobs SET state='cancelled',result=?,updated=? WHERE id=?", (canonical({'message': '設定已改變或排程已過期，請重新預覽後補寄'}), now, job['id'])); return True
+                db.execute("UPDATE mail_report_jobs SET state='cancelled',result=?,updated=? WHERE id=?", (canonical({'message': '設定已改變或排程已過期，請重新預覽後補寄'}), scheduled_at, job['id'])); return True
             # Wait for the existing asynchronous index without blocking requests.
-            try: data = snapshot(db, job['day'])
+            try:
+                message = alert_message(db, job, self.store.path, now) if storage else None
+                if storage and message is None:
+                    db.execute("UPDATE mail_report_jobs SET state='cancelled',updated=? WHERE id=?", (scheduled_at, job['id']))
+                    return True
+                data = None if storage else snapshot(db, job['day'])
             except AuditError as exc:
                 if '索引' in exc.message:
-                    if now-job['created'] > 6*3600:
-                        db.execute("UPDATE mail_report_jobs SET state='failed',result=?,updated=? WHERE id=?", (canonical({'message': '彙總索引等待超過六小時，請檢查後補寄'}), now, job['id']))
+                    if scheduled_at-job['created'] > 6*3600:
+                        db.execute("UPDATE mail_report_jobs SET state='failed',result=?,updated=? WHERE id=?", (canonical({'message': '彙總索引等待超過六小時，請檢查後補寄'}), scheduled_at, job['id']))
                     return False
-                db.execute("UPDATE mail_report_jobs SET state='failed',result=?,updated=? WHERE id=?", (canonical({'message': exc.message}), now, job['id'])); return True
-            db.execute("UPDATE mail_report_jobs SET state='preparing',updated=? WHERE id=?", (now, job['id']))
+                db.execute("UPDATE mail_report_jobs SET state='failed',result=?,updated=? WHERE id=?", (canonical({'message': exc.message}), scheduled_at, job['id'])); return True
+            db.execute("UPDATE mail_report_jobs SET state='preparing',updated=? WHERE id=?", (scheduled_at, job['id']))
         try:
-            images = charts(data)
+            images = None if storage else charts(data)
             credential = os.environ.get(SECRET_ENV) or (protect(encrypted, decrypt=True) if encrypted else '')
             if not credential: raise MailFailure('failed', '尚未設定 M365 Client Secret')
             access_token = token(body, credential); credential = ''
             with self.store.connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 current, current_revision, _ = config(db)
-                if self.stop.is_set() or current_revision != revision:
+                if storage:
+                    message = alert_message(db, job, self.store.path, now)
+                if self.stop.is_set() or current_revision != revision or (storage and message is None):
                     db.execute("UPDATE mail_report_jobs SET state='cancelled',result=?,updated=? WHERE id=?", (canonical({'message': '寄出前停止或設定已改變，未呼叫寄信 API'}), time.time(), job['id'])); return True
                 db.execute("UPDATE mail_report_jobs SET state='sending',updated=? WHERE id=?", (time.time(), job['id']))
-            send(current, access_token, data, images)
+            if storage:
+                send_message(current, access_token, message)
+                body = {**current, 'recipients': [r['emailAddress']['address'] for r in message['toRecipients']]}
+            else:
+                send(current, access_token, data, images)
             self.finish(job, 'accepted', 'M365 已接受（202）；不代表已送達，請依寄件備份／郵件追蹤確認', data, body)
         except MailFailure as exc: self.finish(job, exc.state, exc.message, data, body)
         except AuditError as exc: self.finish(job, 'failed', exc.message, data, body)

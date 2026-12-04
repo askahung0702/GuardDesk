@@ -58,21 +58,33 @@ class ReadObserver:
     Multiple read buffers are not multiple human opens. A new observed open ID
     is distinct even when the same process reopens the same file immediately.
     """
-    def __init__(self,emit,clock=time.monotonic,resolver=None):
-        self.emit=emit;self.clock=clock;self.resolver=resolver;self.seen=collections.OrderedDict();self.pending=collections.OrderedDict()
+    def __init__(self,emit,clock=time.monotonic,resolver=None,capture_context=None):
+        self.emit = emit
+        self.clock = clock
+        self.resolver = resolver
+        self.capture_context = capture_context
+        self.seen = collections.OrderedDict()
+        self.pending = collections.OrderedDict()
+        self.held = collections.OrderedDict()
         self.observed=0;self.open_observations=0;self.read_observations=0;self.pending_overflow=0;self.lifecycle_evictions=0
-    def gap(self):self.seen.clear();self.pending.clear()
+
+    def gap(self):
+        self.seen.clear()
+        self.pending.clear()
+        self.held.clear()
+
     def tick(self):
-        now=self.clock()
-        while self.pending and now-next(iter(self.pending.values()))[0]>=1:
-            key,(_,event)=self.pending.popitem(last=False)
-            if key not in self.seen:self.observe(key,event,now,False)
-    def observe(self,key,event,now,read):
-        self.seen[key]=now
-        while len(self.seen)>4096:self.seen.popitem(last=False);self.lifecycle_evictions+=1
-        self.observed+=1
-        if read:self.read_observations+=1
-        else:self.open_observations+=1
+        # Snapshot short-lived foreground evidence while the file is open.
+        # Only a read or close can settle the observation for this lifetime.
+        now = self.clock()
+        while self.pending and now - next(iter(self.pending.values()))[0] >= 1:
+            key, (_, event) = self.pending.popitem(last=False)
+            details, occurred = self.details(event, False)
+            if self.capture_context:
+                self.capture_context(details, occurred)
+            self.held[key] = details, occurred
+
+    def details(self,event,read):
         details={'path':event['path'],'process_id':event['pid'],'thread_id':event.get('tid'),
                  'source':'windows_etw_file_io','evidence':'completed_native_read' if read else 'completed_native_open',
                  'user':None,'human_read_confirmed':False,'deduplication':'observed_open_lifetime','native_open_id':event.get('open_id',0)}
@@ -80,25 +92,44 @@ class ReadObserver:
         else:details['read_confirmed']=False
         if event.get('non_directory_confirmed'):details['object_type']='file';details['object_type_evidence']='native_non_directory_option'
         if self.resolver:details.update(self.resolver.resolve(event))
-        self.emit(details,event.get('occurred',time.time()))
+        return details,event.get('occurred',time.time())
+
     def feed(self,event):
-        if event.get('op')=='close':
-            key=(event.get('pid'),ntpath.normcase(event['path']),event.get('open_id',0))
-            pending=self.pending.pop(key,None)
-            if pending and key not in self.seen:self.observe(key,pending[1],self.clock(),False)
+        op = event.get('op')
+        if op not in ('read','open','close') or type(event.get('pid')) is not int or event['pid'] <= 4:
+            return
+        key = event['pid'], ntpath.normcase(event['path']), event.get('open_id',0)
+        if op == 'close':
+            pending = self.pending.pop(key,None)
+            held = self.held.pop(key,None)
             self.seen.pop(key,None)
+            if pending or held:
+                self.open_observations += 1
+                self.observed += 1
+                self.emit(*(held or self.details(pending[1],False)))
             return
-        if event.get('op') not in ('read','open') or event.get('status')!=0 or type(event.get('pid')) is not int or event['pid']<=4:return
-        if event['op']=='read' and (type(event.get('bytes')) is not int or event['bytes']<=0):return
-        now=self.clock()
-        key=(event['pid'],ntpath.normcase(event['path']),event.get('open_id',0))
-        if key in self.seen:return
-        if event['op']=='open':
-            if key not in self.pending:
-                self.pending[key]=(now,dict(event))
-                if len(self.pending)>4096:self.pending.popitem(last=False);self.pending_overflow+=1
+        if event.get('status') != 0 or key in self.seen:
             return
-        self.pending.pop(key,None);self.observe(key,event,now,True)
+        if op == 'open':
+            if key in self.pending or key in self.held:
+                return
+            if len(self.pending) + len(self.held) >= 4096:
+                oldest = self.held if self.held else self.pending
+                oldest.popitem(last=False)
+                self.pending_overflow += 1
+            self.pending[key] = self.clock(), dict(event)
+            return
+        if type(event.get('bytes')) is not int or event['bytes'] <= 0:
+            return
+        self.pending.pop(key,None)
+        self.held.pop(key,None)
+        self.seen[key] = None
+        if len(self.seen) > 4096:
+            self.seen.popitem(last=False)
+            self.lifecycle_evictions += 1
+        self.read_observations += 1
+        self.observed += 1
+        self.emit(*self.details(event,True))
 
 
 class NativeTrace:
@@ -126,6 +157,9 @@ class NativeTrace:
         self.api.gd_trace_aux_stats.argtypes=[ctypes.POINTER(ctypes.c_uint64),ctypes.c_uint32];self.api.gd_trace_aux_stats.restype=ctypes.c_uint32
         self.api.gd_trace_start.argtypes=[ctypes.POINTER(ctypes.c_wchar_p),ctypes.c_uint32];self.api.gd_trace_start.restype=ctypes.c_uint32
         self.api.gd_trace_start_filtered.argtypes=[ctypes.POINTER(ctypes.c_wchar_p),ctypes.c_uint32,ctypes.POINTER(ctypes.c_wchar_p),ctypes.c_uint32];self.api.gd_trace_start_filtered.restype=ctypes.c_uint32
+        if not hasattr(self.api,'gd_trace_start_smb_filtered'):raise OSError('SMB read collector missing; update the complete native component')
+        self.api.gd_trace_start_smb_filtered.argtypes=self.api.gd_trace_start_filtered.argtypes
+        self.api.gd_trace_start_smb_filtered.restype=ctypes.c_uint32
         self.api.gd_trace_poll.argtypes=[ctypes.POINTER(self.Record),ctypes.c_uint32,ctypes.POINTER(ctypes.c_uint64)];self.api.gd_trace_poll.restype=ctypes.c_uint32
         self.api.gd_trace_stop.argtypes=[];self.api.gd_trace_stop.restype=ctypes.c_uint32
         self.active=False;self.mappings=[];self.stats={}
@@ -136,9 +170,10 @@ class NativeTrace:
 
     def start_policy(self,policy,watch,runtime=None):
         from .document_scope import paths,early_exclusions
-        return self._start_paths(paths(policy,watch),early_exclusions(policy,runtime),skip_unsupported=policy['scope']=='all_local')
+        general=policy['enabled'] and policy['scope']=='all_local'
+        return self._start_paths(paths(policy,watch),early_exclusions(policy,runtime),skip_unsupported=general,network_reads=general)
 
-    def _start_paths(self,paths,exclusions=(),skip_unsupported=False):
+    def _start_paths(self,paths,exclusions=(),skip_unsupported=False,network_reads=False):
         kernel=ctypes.WinDLL('kernel32',use_last_error=True)
         kernel.QueryDosDeviceW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint32];kernel.QueryDosDeviceW.restype=ctypes.c_uint32
         kernel.GetDriveTypeW.argtypes=[ctypes.c_wchar_p];kernel.GetDriveTypeW.restype=ctypes.c_uint32
@@ -158,16 +193,20 @@ class NativeTrace:
                 self.unsupported_volumes+=1
         rejected=[]
         for path in exclusions:
+            if network_reads and path.startswith('\\\\') and 8<=len(path.rstrip('\\'))<=510:
+                rejected.append(path.rstrip('\\'))
+                continue
             if len(ntpath.splitdrive(path)[0])!=2:continue
             try:
                 value=device_path(path.casefold())
                 if len(value)<=510:rejected.append(value)
             except OSError:continue # authoritative exclusion still applies before queueing
-        if not selected:return
+        if not selected and not network_reads:return
         from .process_audit import security_privilege
         try:
             with security_privilege(ctypes.WinDLL('advapi32',use_last_error=True),'SeSystemProfilePrivilege'):
-                code=self.api.gd_trace_start_filtered((ctypes.c_wchar_p*len(selected))(*selected),len(selected),(ctypes.c_wchar_p*len(rejected))(*rejected),len(rejected))
+                start=self.api.gd_trace_start_smb_filtered if network_reads else self.api.gd_trace_start_filtered
+                code=start((ctypes.c_wchar_p*len(selected))(*selected),len(selected),(ctypes.c_wchar_p*len(rejected))(*rejected),len(rejected))
                 if not code:self.active=True
         except OSError:
             self.stop();raise

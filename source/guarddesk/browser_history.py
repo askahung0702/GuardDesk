@@ -205,7 +205,7 @@ class BrowserHistory:
                 ' WHERE ' + where + ' AND ' + remote + 'v.visit_time>=?' + local +
                 ' ORDER BY v.id LIMIT ?', (*title_args, value, chrome_time(cursor['since']), BATCH)).fetchall()
         from .browser_host import sanitize_url
-        from .audit_collection import domain_visit, domain_visit_id
+        from .audit_collection import detailed_visit_id, domain_visit, domain_visit_id
         count = 0
         with self.agent.db() as db:
             for visit_id, timestamp, url, title, transition in rows:
@@ -230,6 +230,8 @@ class BrowserHistory:
                     if details is None:
                         continue
                 eid = domain_visit_id(self.agent.config.get('device_id'), occurred, details)
+                if eid is None:
+                    eid = detailed_visit_id(self.agent.config.get('device_id'), occurred, details)
                 if eid is None:
                     eid = 'history-' + hashlib.sha256((identity + cursor['generation'] + str(visit_id)).encode()).hexdigest()
                 before = db.total_changes

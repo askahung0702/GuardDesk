@@ -5,6 +5,7 @@ import copy,hashlib,json,os,subprocess,sys,tempfile,unittest,zipfile
 from unittest.mock import Mock, patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from build_management import output_path,build_lock,one_new,Pipeline,passing,accepted_baseline_package,prerequisites,execute
+from build_management import verify_previous_management_zip
 from management_package import approved_endpoint_msi,publish,verify_zip,clean_scan,package
 from native_inputs import prepare
 from worktree import digest,webrtc_source
@@ -23,6 +24,24 @@ class ManagementBuildTest(unittest.TestCase):
         self.assertTrue(clean_scan(0,b'Scan finished. Found no threats.'))
         for code,raw in ((0,b'Threat remediated'),(0,b''),(2,b'found no threats.'),(0,'unknown localized result'.encode())):
             self.assertFalse(clean_scan(code,raw))
+
+    def test_complete_previous_revision_can_supply_only_its_delivered_product(self):
+        args=SimpleNamespace(version='0.4.142',revision='002')
+        directory=self.root/'dist'
+        directory.mkdir()
+        path=directory/'GuardDesk-Management-0.4.142-internal-001.zip'
+        with zipfile.ZipFile(path,'x') as archive:
+            archive.writestr('GuardDesk/GuardDesk.exe',b'part')
+            archive.writestr('BUILD-INFO.json',b'{}')
+        release={'revision':'001','actual_zip_cases':21,'package':str(path),'package_sha256':digest(path)}
+        build={'files':{'GuardDesk.exe':{'sha256':hashlib.sha256(b'part').hexdigest()}}}
+        verify_previous_management_zip(self.root,args,release,build)
+        for invalid in ({'revision':'002'},{'revision':'003'},{'actual_zip_cases':0},{'package_sha256':'0'*64}):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                verify_previous_management_zip(self.root,args,{**release,**invalid},build)
+        for files in ({},{'GuardDesk.exe':{'sha256':'0'*64}}):
+            with self.subTest(files=files),self.assertRaises(ValueError):
+                verify_previous_management_zip(self.root,args,release,{'files':files})
     def test_explicit_webrtc_checkout_requires_pinned_clean_tracked_source(self):
         vendor=self.root/'external'/'src';vendor.mkdir(parents=True);(vendor/'.git').mkdir()
         dependencies=self.root/'dependencies';dependencies.mkdir()
@@ -256,6 +275,7 @@ class ManagementBuildTest(unittest.TestCase):
             self.assertEqual(call.kwargs['runtime_files'], build['endpoint_files'])
         self.assertEqual(proof['manual_endpoint_msi_downloads']['count'], 2)
         with zipfile.ZipFile(candidate) as archive:
+            self.assertIn('本包已包含核准的 Agent MSI。', archive.read('README-Management.txt').decode('utf-8-sig'))
             self.assertEqual(json.loads(archive.read(releases.DOWNLOAD_CATALOG)), [row for _, row in approvals.values()])
             self.assertEqual([name for name in archive.namelist() if name.endswith('.msi')], list(approvals))
             for name, (artifact, _) in approvals.items():

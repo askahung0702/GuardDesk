@@ -7,10 +7,15 @@ from pathlib import Path
 
 def purge_stamp(source):
     with closing(sqlite3.connect(Path(source).as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='endpoint_purges'").fetchone():return 0
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='endpoint_purges'").fetchone():return (0,0)
         if db.execute("SELECT 1 FROM endpoint_purges WHERE state<>'completed' LIMIT 1").fetchone():raise ValueError('端點資料清除中，完成後再備份／搬移中心')
         row=db.execute('SELECT rowid FROM endpoint_purges ORDER BY rowid DESC LIMIT 1').fetchone()
-        return row[0] if row else 0
+        archived=0
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='audit_retention_jobs'").fetchone():
+            if db.execute("SELECT 1 FROM audit_retention_jobs WHERE state IN ('queued','running') LIMIT 1").fetchone():
+                raise ValueError('NAS 封存清理尚未結束，請待已驗證的清理工作完成後再搬移中心')
+            archived=db.execute('SELECT COALESCE(sum(removed),0) FROM audit_retention_jobs').fetchone()[0]
+        return (row[0] if row else 0,archived)
 
 
 def snapshot(source,target,migration=False):

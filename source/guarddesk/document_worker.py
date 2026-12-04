@@ -16,12 +16,13 @@ class DocumentWorker:
         self.trusted=False
         self.next_sacl_retry=0
         self.read_report={'status':'waiting_retry'}
-        from .file_access import Filter,OpenReducer
+        from .file_access import AccessBursts,Filter,OpenReducer
         from .document_context import Context
         self.context=Context(agent);self.access_filter=Filter(self.context);self.open_reducer=OpenReducer();self.filtered_access={}
         self.pending_access=collections.OrderedDict()
         from .document_queue import CandidateQueue
         self.candidate_queue=CandidateQueue(agent)
+        self.access_bursts=AccessBursts(self.candidate_queue.add, retain_seconds=True)
         from .document_writes import WriteObserver
         from .document_process import ProcessResolver
         self.writer=WriteObserver(self.emit_write,admit=self.admit_write,resolver=ProcessResolver(),overflow=self.write_overflow)
@@ -48,9 +49,12 @@ class DocumentWorker:
         if not all(permits(details[k],self.policy['file_audit'],watch,self.agent.audit_runtime) for k in ('path','destination_path')):return
         self.candidate_queue.add(details,occurred)
 
+    def capture_open_context(self,details,occurred):
+        self.access_filter.capture_open_context(details,self.policy['file_audit']['exclude_paths'],occurred)
+
     def emit_read(self,details,occurred):
         from .document_scope import permits
-        if permits(details['path'],self.policy['file_audit'],self.agent.config.get('audit_watch',str(self.agent.root)),self.agent.audit_runtime):
+        if permits(details['path'],self.policy['file_audit'],self.agent.config.get('audit_watch',str(self.agent.root)),self.agent.audit_runtime,network_reads=True):
             why=self.access_filter.check(details,self.policy['file_audit']['exclude_paths'],occurred)
             if why:
                 if why in ('context_unavailable','foreground_not_observed'):
@@ -63,7 +67,7 @@ class DocumentWorker:
                     return
                 self.filtered_access[why]=self.filtered_access.get(why,0)+1
                 return
-            if self.open_reducer.admit(details):self.candidate_queue.add(details,occurred,kind='file.opened')
+            if self.open_reducer.admit(details):self.access_bursts.add(details,occurred)
 
     def write_overflow(self,count):self.candidate_queue.overflow+=count
 
@@ -92,7 +96,7 @@ class DocumentWorker:
             key,(expires,details,occurred)=self.pending_access.popitem(last=False)
             why=self.access_filter.check(details,self.policy['file_audit']['exclude_paths'],occurred)
             if why is None:
-                if self.open_reducer.admit(details):self.candidate_queue.add(details,occurred,kind='file.opened')
+                if self.open_reducer.admit(details):self.access_bursts.add(details,occurred)
             elif time.monotonic()<expires and why in ('context_unavailable','foreground_not_observed'):
                 self.pending_access[key]=(expires,details,occurred)
             else:self.filtered_access[why]=self.filtered_access.get(why,0)+1
@@ -131,6 +135,7 @@ class DocumentWorker:
         # Revoke stale collection before any fallible ACL restoration or policy
         # query. A conflicting SACL must not keep an old ETW scope alive.
         if self.trace and (signature!=self.trace_signature or not collect):
+            self.access_bursts.tick(force=True)
             self.writer.gap()
             self.trace.stop();self.trace=None;self.correlator.gap();self.reader.gap()
             self.open_reducer.gap();self.context.close()
@@ -158,9 +163,9 @@ class DocumentWorker:
             try:trace.start_policy(general,watch,self.agent.audit_runtime)
             except OSError:
                 trace.stop();raise
-            if not trace.active:raise OSError('No eligible local fixed volume for general file auditing')
+            if not trace.active:raise OSError('No eligible file audit scope')
             from .document_process import ProcessResolver
-            self.trace=trace;self.trace_signature=signature;self.correlator=CopyCorrelator(self.emit);self.reader=ReadObserver(self.emit_read,resolver=ProcessResolver());self.last_loss=0
+            self.trace=trace;self.trace_signature=signature;self.correlator=CopyCorrelator(self.emit);self.reader=ReadObserver(self.emit_read,resolver=ProcessResolver(),capture_context=self.capture_open_context);self.last_loss=0
         if self.trace:
             events=[];drain_until=time.monotonic()+.015
             for _ in range(4):
@@ -168,6 +173,7 @@ class DocumentWorker:
                 if len(batch)<256 or time.monotonic()>=drain_until:break
             stats=self.trace.stats
             if stats['consumer_result']:
+                self.access_bursts.tick(force=True)
                 self.writer.gap()
                 self.correlator.gap();self.reader.gap();self.trace.stop();self.trace=None;self.next_retry=time.monotonic()+60
                 self.open_reducer.gap()
@@ -176,6 +182,7 @@ class DocumentWorker:
                 self.read_report={'status':'trace_failed',**stats}
                 return
             if stats['dropped']!=self.last_loss or stats['consumer_result']:
+                self.access_bursts.tick(force=True)
                 self.writer.gap()
                 self.correlator.gap();self.reader.gap()
                 self.open_reducer.gap()
@@ -187,11 +194,14 @@ class DocumentWorker:
                 events=[]
             for event in events:
                 from .document_scope import permits
-                if permits(event['path'],general,watch,self.agent.audit_runtime):
-                    self.reader.feed(event);self.correlator.feed(event);self.writer.feed(event)
+                if permits(event['path'],general,watch,self.agent.audit_runtime,network_reads=True):
+                    self.reader.feed(event)
+                    if not event['path'].startswith('\\\\'):
+                        self.correlator.feed(event);self.writer.feed(event)
             self.reader.tick()
             self.writer.tick()
             self.drain_access()
+            self.access_bursts.tick()
             self.candidate_queue.overflow+=self.reader.pending_overflow;self.reader.pending_overflow=0
             self.copy_report={'status':'collecting_candidates','evidence':'completed_io_range_candidate','whole_file_copy_confirmed':False,**stats,'ambiguous_suppressed':self.correlator.ambiguous}
             self.read_report={'status':'collecting_native_reads','source':'general_file_policy','evidence':'completed_native_read_or_open',**stats,'read_observations':self.reader.read_observations,'open_observations':self.reader.open_observations,'sacl_required':False,'scope':general['scope'],'deduplication':'open_lifetime_and_input_generation','lifecycle_evictions':self.reader.lifecycle_evictions,'merged_logical_opens':self.open_reducer.merged,'interaction_context':self.context.status()}
@@ -199,11 +209,13 @@ class DocumentWorker:
             from .file_access import options
             self.read_report.update(file_access_filter=options(general['exclude_paths']),filtered_access=dict(self.filtered_access),filter_minimum_version='0.4.54')
             self.read_report['write_activity']=self.writer.status()
+            self.read_report['network_share_opens']=general['scope']=='all_local'
             self.read_report['pending_interaction']=len(self.pending_access)
+            self.read_report['awaiting_read_or_close']=len(self.reader.pending)+len(self.reader.held)
             if options(general['exclude_paths'])['mode']=='interactive':
                 context_status=self.read_report['interaction_context']
                 if not context_status['fresh_samples'] or context_status['fresh_samples']<context_status.get('active_sessions',0):
-                    self.read_report['status']='collecting_no_active_session' if context_status.get('session_query_available') and not context_status.get('active_sessions') else 'interaction_context_unavailable'
+                    self.read_report['status']='collecting_no_active_session' if context_status.get('session_query_available') and not context_status.get('active_sessions') else 'collecting_reads_without_context'
         else:
             state='compatibility_paused' if paused else 'waiting_retry' if collect else 'disabled'
             self.copy_report={'status':state,'whole_file_copy_confirmed':False};self.read_report={'status':state,'source':'general_file_policy'}
@@ -244,6 +256,7 @@ class DocumentWorker:
                 if self.trace:self.trace.stop()
             finally:
                 try:
+                    self.access_bursts.tick(force=True)
                     self.writer.tick(force=True)
                     # At most four owned batches; preserve queued evidence when
                     # a scope is revoked or the companion exits normally.

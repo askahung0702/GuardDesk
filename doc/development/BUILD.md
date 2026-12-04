@@ -27,8 +27,8 @@ python dev/develop.py notices
 唯一入口是根目錄Build-Management.cmd，明確傳入新版本與修訂：
 
 ```cmd
-Build-Management.cmd --version 0.4.123 --artifact-root C:\ApprovedArtifacts --check
-Build-Management.cmd --version 0.4.123 --artifact-root C:\ApprovedArtifacts
+Build-Management.cmd --version 0.4.146 --artifact-root C:\ApprovedArtifacts --check
+Build-Management.cmd --version 0.4.146 --artifact-root C:\ApprovedArtifacts
 ```
 
 版本須大於參照基線，輸出存在即停止。--check只核對前置。完整流程核對依賴、來源、notices、原生及service收據，組裝匹配cohort，執行來源回歸、完整EXE/MIS角色與PYZ門檻、容量／移除／MSI／升級／生命週期測試，最後驗證真正ZIP、NTFS、中文／空白路徑、CMD碼頁及正常Defender掃描。
@@ -44,4 +44,4 @@ Build-Management.cmd --version 0.4.123 --artifact-root C:\ApprovedArtifacts
 不以修改歷史recipe、略過gate、加入Defender排除或混用DLL取得包。正式發布另需可信簽章及外部Server／端點生命週期、UAC、效能與組織防護驗收。
 
 
-目前參照功能基線為 122／001。完整打包需備妥 122 升級驗證原包、111 舊服務復原驗證原包與其完整性收據。WebRTC 來源可透過 `--webrtc-source` 指定。建置入口會檢查鎖定版本及工作區狀態。
+目前參照功能基線為 145／002。完整打包需備妥對應的受控升級與服務復原輸入及完整性收據。WebRTC 來源可透過 `--webrtc-source` 指定。建置入口會檢查鎖定版本及工作區狀態。

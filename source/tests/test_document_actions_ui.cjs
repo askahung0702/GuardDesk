@@ -34,7 +34,10 @@ for(const kind of extra){
  assert.ok(pinned.includes(`value="${kind}" selected`));
  assert.equal(keys(pinned).filter(k=>k===kind).length,1);
 }
-assert.ok(!keys(options('applications','',true)).some(k=>k.startsWith('file.')));
+assert.deepEqual(keys(options('applications','',true)).filter(k=>k.startsWith('file.')).sort(),
+ ['file.open_requested','file.opened']);
+assert.ok(!keys(options('applications')).includes('file.open_requested'));
+assert.ok(options('applications','file.opened').includes('執行檔存取（開啟／讀取）'));
 assert.ok(keys(options('web')).includes('web.navigation'));
 assert.ok(keys(options('uploads','',true)).every(k=>!k||k.startsWith('web.upload_')));
 assert.ok(!keys(options('files')).some(k=>k.startsWith('web.')));
@@ -65,9 +68,38 @@ ctx.events.items=[{id:'word',kind:'file.opened',occurred:1,received:2,device_nam
  details:{path:String.raw`C:\Docs\report.docx`,process:String.raw`C:\Office\WINWORD.EXE`,user:null,
  evidence:'completed_native_read',interaction:'recent_input_foreground'}}];
 const row=run('detailedAudit()');
+assert.ok(row.includes('>Microsoft Word</span>'));
+const originalDetails=ctx.events.items[0].details;
+const docCell=details=>{ctx.observed={kind:'file.opened',details};return run('documentProgramCell(observed)');};
+assert.ok(docCell({...originalDetails,process:'swriter.exe'}).includes('>LibreOffice Writer</span>'));
+assert.ok(docCell({...originalDetails,process:'explorer.exe'}).includes('Word 文件 · 開啟程式未確認'));
+assert.ok(!docCell({...originalDetails,process:'explorer.exe'}).includes('Microsoft Word'));
+assert.ok(docCell({...originalDetails,process:null,process_id:123}).includes('PID 123'));
+assert.ok(docCell({...originalDetails,process:'<reader>.exe'}).includes('&lt;reader&gt;.exe'));
+const observed={...ctx.events.items[0],device_id:'LAB01',occurred:100,details:{...originalDetails,
+ source:'windows_etw_file_io',process_id:123,process_created:1,process_session_id:1,process_identity_status:'creation_time_checked',interaction:'unconfirmed'}};
+ctx.previewRows=[observed,{...observed,id:2,occurred:100.5},{...observed,id:3,occurred:101}];
+assert.equal(run("groupedAuditRows(previewRows,7,r=>'ROW'+r.id)"),'ROWwordROW3');
+run("auditSort='path'");
+assert.equal(run("groupedAuditRows(previewRows,7,r=>'ROW'+r.id)"),'ROWwordROW3');
+run("auditCategory='';auditSort='occurred'");
+assert.equal(run("groupedAuditRows(previewRows,7,r=>'ROW'+r.id)"),'ROWwordROW2ROW3');
+run("auditCategory='documents'");
+ctx.previewRows[1]={...observed,details:{...observed.details,process_session_id:2}};
+assert.equal(run("groupedAuditRows(previewRows,7,r=>'ROW'+r.id)"),'ROWwordROWwordROW3');
+ctx.observed={...observed,details:{...observed.details,access_observations:3}};
+assert.ok(run('documentEvidence(observed)').includes('合併 3 筆存取觀察'));
 assert.ok(row.includes('WINWORD.EXE'));assert.ok(row.includes('report.docx'));assert.ok(row.includes('來源未提供'));
 assert.ok(!row.includes('檔案內容或屬性變更（歷史）'));
 assert.ok(row.includes('最近輸入與前景程式關聯'));assert.ok(row.includes('未證明人工閱讀'));
+run("auditCategory='applications';auditKind='file.opened'");
+ctx.events.items[0].details.path=String.raw`C:\Tools\FtaFrame.exe`;
+const appRow=run('detailedAudit()').split('<tbody>').pop();
+assert.ok(appRow.includes('FtaFrame.exe')&&appRow.includes('執行檔存取（開啟／讀取）'));
+assert.ok(!appRow.includes('應用程式啟動'));
+assert.equal(new URLSearchParams(run('auditQuery(true)')).get('kind'),'file.opened');
+run("auditCategory='documents'");
+ctx.events.items[0].details.path=String.raw`C:\Docs\report.docx`;
 ctx.events.items[0].kind='file.written';ctx.events.items[0].details.written_bytes=1024;
 run("auditKind='file.written'");
 const written=run('detailedAudit()');

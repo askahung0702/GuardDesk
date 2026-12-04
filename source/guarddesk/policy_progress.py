@@ -99,6 +99,7 @@ def progress(device,effective):
     elif not online:state,reason='offline','端點離線'
     elif not fresh or access.get('filter_minimum_version')!='0.4.54':state,reason='pending','互動關聯、背景排除與開啟合併需原生元件 0.4.54；接收策略不代表已啟用'
     elif access.get('file_access_filter')!=desired:state,reason='pending','等待目前背景讀取排除設定的回報'
+    elif access.get('status')=='collecting_reads_without_context':state,reason='reported','已收集可辨識程序的實際讀取，使用者互動尚未確認'
     elif access.get('status')=='interaction_context_unavailable':state,reason='pending','尚無可用使用者互動情境；普通開啟暫不列入，請查看端點診斷或切回完整程序存取'
     elif access.get('status') in ('collecting_native_reads','collecting_native_reads_limited','collecting_no_active_session','backlog_full'):state,reason='reported','元件已回報背景排除及開啟合併；互動關聯不代表已確認人工閱讀'
     else:state,reason='pending','等待文件收集器啟動或重試'

@@ -24,6 +24,7 @@ static GUID OwnGuid=NormalGuid;
 static const wchar_t *Session=L"GuardDesk-DocumentIO-v1";
 static const wchar_t *Mutex=L"Global\\GuardDesk-DocumentIO-v1-Owner";
 static bool fixtureMode=false;
+static bool collectNetworkReads=false;
 struct Record {uint64_t time,offset,bytes;uint32_t pid,tid,op,status;uint64_t openId;wchar_t path[512];};
 static constexpr uint32_t NonDirectoryFlag=0x20000;
 struct Pending {Record value;uint64_t stamp,fileObject=0;};
@@ -78,6 +79,48 @@ static bool scoped(const std::wstring& path) {
     for(const auto& rule:exclusions)if(excludedPath(path,rule))return false;
     for(const auto& root:roots)if(path.size()>root.size()&&_wcsnicmp(path.c_str(),root.c_str(),root.size())==0&&path[root.size()]=='\\')return true;
     return false;
+}
+// Interpret names from the kernel event itself. A user's mapped letter is
+// session-local and must never be resolved or opened under the service token.
+static bool networkDocumentName(std::wstring& path) {
+    const wchar_t* prefixes[]={L"\\Device\\Mup\\",L"\\Device\\LanmanRedirector\\",
+        L"\\Device\\DfsClient\\",L"\\??\\UNC\\",L"\\\\?\\UNC\\",L"\\\\"};
+    size_t start=0;
+    for(const auto prefix:prefixes) {
+        const size_t n=wcslen(prefix);
+        if(_wcsnicmp(path.c_str(),prefix,n)==0){start=n;break;}
+    }
+    if(!start)return false;
+    for(auto provider:{L";LanmanRedirector\\",L";DfsClient\\"}){
+        const size_t length=wcslen(provider);
+        if(_wcsnicmp(path.c_str()+start,provider,length)==0){start+=length;break;}
+    }
+    // MUP spells a mapped domain namespace DfsClient\;G:<logon ID>\...
+    // The qualifier distinguishes this from a real server named DfsClient.
+    const wchar_t dfsMapping[]=L"DfsClient\\;";
+    if(_wcsnicmp(path.c_str()+start,dfsMapping,_countof(dfsMapping)-1)==0)
+        start+=_countof(dfsMapping)-2;
+    if(start<path.size()&&path[start]==L';'){
+        // LanmanRedirector decorates mapped opens with ;G:<logon ID>.
+        const auto end=path.find(L'\\',start);
+        if(end==std::wstring::npos||end<=start+3||end-start>19||
+           !iswalpha(path[start+1])||path[start+2]!=L':')return false;
+        for(size_t i=start+3;i<end;++i)if(!iswxdigit(path[i]))return false;
+        start=end+1;
+    }
+    const auto serverEnd=path.find(L'\\',start);
+    if(serverEnd==std::wstring::npos||serverEnd==start)return false;
+    const auto shareEnd=path.find(L'\\',serverEnd+1);
+    if(shareEnd==std::wstring::npos||shareEnd==serverEnd+1||
+       shareEnd+1>=path.size()||path.back()==L'\\')return false;
+    auto server=path.substr(start,serverEnd-start);
+    auto share=path.substr(serverEnd+1,shareEnd-serverEnd-1);
+    if(server.find_first_of(L";:@?/")!=std::wstring::npos||server==L"."||server==L".."||
+       _wcsicmp(server.c_str(),L"tsclient")==0)return false;
+    for(auto reserved:{L"IPC$",L"PIPE",L"MAILSLOT",L"DavWWWRoot"})
+        if(_wcsicmp(share.c_str(),reserved)==0)return false;
+    path.replace(0,start,L"\\\\");
+    return true;
 }
 static void issuer(EVENT_RECORD* e,Record& r) {
     r.time=e->EventHeader.TimeStamp.QuadPart;r.pid=e->EventHeader.ProcessId;
@@ -179,9 +222,17 @@ static void callbackImpl(EVENT_RECORD* e) {
         if(!key||!field(e,op==64?L"OpenPath":L"FileName",path,sizeof(path)-2,&n)) {++unknown;return;}
         if(op==35){names.erase(key);return;}
         std::wstring value(path,n/2);auto zero=value.find(L'\0');if(zero!=std::wstring::npos)value.resize(zero);
-        if(!scoped(value)){names.erase(key);return;}
+        if(!scoped(value)){
+            if(!collectNetworkReads||!networkDocumentName(value)){names.erase(key);return;}
+            for(const auto& rule:exclusions)if(excludedPath(value,rule)){names.erase(key);return;}
+        }
         if(names.size()>=8192){names.clear();pending.clear();++dropped;}
         auto previous=names.find(key);
+        // A later name event for the same file object can report the DFS
+        // referral target. Keep the observed open path until close/reopen.
+        if(op!=64&&previous!=names.end()&&previous->second.pid&&
+           previous->second.path.compare(0,2,L"\\\\")==0&&value.compare(0,2,L"\\\\")==0)
+            value=previous->second.path;
         uint64_t openId=(op==64||previous==names.end())?++nextOpenId:previous->second.openId;
         const bool knownDirectory=op!=64&&previous!=names.end()&&previous->second.directory;
         const bool knownFile=op!=64&&previous!=names.end()&&previous->second.nonDirectory&&
@@ -206,7 +257,8 @@ static void callbackImpl(EVENT_RECORD* e) {
         const bool exactObject=it!=names.end();
         // A size request must match the open instance, not a shared name key.
         if(it==names.end()&&op!=69)it=names.find(number(e,L"FileKey"));
-        if(it==names.end()||((op==68||op==69)&&it->second.directory))return;
+        if(it==names.end()||it->second.directory)return;
+        if(op!=67&&it->second.path.compare(0,2,L"\\\\")==0)return;
         if(!it->second.pid)it->second.pid=actor.pid;
         uint64_t irp=number(e,L"IrpPtr");if(!irp){++unknown;return;}
         Record r=actor;r.offset=op==69?0:number(e,L"Offset");r.bytes=op==69?endSize:number(e,L"IoSize");r.op=op;
@@ -228,7 +280,12 @@ static void callbackImpl(EVENT_RECORD* e) {
             auto name=names.find(fileObject);
             if(name!=names.end()&&name->second.openId==r.openId)name->second.nonDirectory=true;
         }
-        if(completeRecord(r,status,extra,age)){push(r);++completed;}
+        if(completeRecord(r,status,extra,age)){
+            // Remote opens require non-directory evidence from the operation.
+            // An ambiguous open may still yield a later, completed data read.
+            if(r.path[0]==L'\\'&&r.path[1]==L'\\'&&r.op!=67&&!(r.op==64&&fileOpen))return;
+            push(r);++completed;
+        }
     }
 }
 static void WINAPI callback(EVENT_RECORD* e) {try{callbackImpl(e);}catch(...){++dropped;}}
@@ -237,8 +294,9 @@ static DWORD WINAPI consume(void*) {SetThreadPriority(GetCurrentThread(),THREAD_
 extern "C" __declspec(dllexport) DWORD gd_trace_record_size(){return sizeof(Record);}
 extern "C" __declspec(dllexport) DWORD gd_trace_lifecycle_version(){return 1;}
 extern "C" __declspec(dllexport) DWORD gd_trace_write_activity_version(){return 3;}
-static DWORD startFiltered(const wchar_t* const* selected,DWORD count,const wchar_t* const* rejected,DWORD rejectedCount) {
-    if(threadHandle||!count||count>26||rejectedCount>128||(!selected)||(!rejected&&rejectedCount))return ERROR_INVALID_PARAMETER;
+static DWORD startFiltered(const wchar_t* const* selected,DWORD count,const wchar_t* const* rejected,DWORD rejectedCount,bool networkReads=false) {
+    if(threadHandle||(!count&&!networkReads)||count>26||rejectedCount>128||(!selected&&count)||(!rejected&&rejectedCount))return ERROR_INVALID_PARAMETER;
+    collectNetworkReads=networkReads;
     roots.clear();exclusions.clear();names.clear();pending.clear();records.clear();recentOpens.clear();openOrder.clear();mergedIo=0;coalescedOpens=0;dropped=0;unknown=0;completed=0;consumerResult=0;stopping=false;nextOpenId=0;
     for(DWORD i=0;i<count;++i){if(!selected[i]||wcslen(selected[i])<8||wcslen(selected[i])>450)return ERROR_INVALID_PARAMETER;roots.push_back(selected[i]);}
     for(DWORD i=0;i<rejectedCount;++i){if(!rejected[i]||wcslen(rejected[i])<8||wcslen(rejected[i])>510)return ERROR_INVALID_PARAMETER;exclusions.push_back(rejected[i]);}
@@ -266,6 +324,11 @@ extern "C" __declspec(dllexport) DWORD gd_trace_start_filtered(const wchar_t* co
     if(threadHandle||session)return ERROR_ALREADY_EXISTS;
     fixtureMode=false;OwnGuid=NormalGuid;Session=L"GuardDesk-DocumentIO-v1";Mutex=L"Global\\GuardDesk-DocumentIO-v1-Owner";
     return startFiltered(selected,count,rejected,rejectedCount);
+}
+extern "C" __declspec(dllexport) DWORD gd_trace_start_smb_filtered(const wchar_t* const* selected,DWORD count,const wchar_t* const* rejected,DWORD rejectedCount) {
+    if(threadHandle||session)return ERROR_ALREADY_EXISTS;
+    fixtureMode=false;OwnGuid=NormalGuid;Session=L"GuardDesk-DocumentIO-v1";Mutex=L"Global\\GuardDesk-DocumentIO-v1-Owner";
+    return startFiltered(selected,count,rejected,rejectedCount,true);
 }
 // Local administrator fixture entry only, no IPC or additional privilege.
 // Fixed separate GUID/name prevents acceptance tests stopping the live Agent.

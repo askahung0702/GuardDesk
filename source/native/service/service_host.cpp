@@ -454,7 +454,7 @@ int wmain(int argc,wchar_t** argv){
             const auto result=supervise_with(state,[&]()->DWORD{return ++launches<=8?0xc0000005u:0;},
                 [&](DWORD delay){waits.push_back(delay);env.ticks+=delay;tick+=delay;return false;},
                 [&]{return tick;},[&]{return stopping;},env);
-            require(result==0 && launches==9 && waits==std::vector<DWORD>{30000,60000,300000,1800000,7200000,21600000,21600000,21600000});
+            require(result==0 && launches==9 && waits==std::vector<DWORD>{30000,60000,300000,600000,7200000,21600000,21600000,21600000});
             require(state.record.hold==none && state.record.first_error==0xc0000005u);
             State cancel;cancel.record.window_start=cancel.record.updated=tick;unsigned canceled_launches=0;
             require(supervise(cancel,[&]()->DWORD{++canceled_launches;return 27;},[&](DWORD){stopping=true;return true;},[&]{return tick;},[&]{return stopping;})==0);
@@ -504,7 +504,7 @@ int wmain(int argc,wchar_t** argv){
                 [&]{return tick;},[]{return false;},env)==0 && pressure_waits==std::vector<DWORD>{60000,30000} && !relieved.record.attempts);
             State flapping;flapping.record.window_start=flapping.record.updated=tick;
             for(unsigned i=0;i<3;++i){flapping.record.schedule.stage=0;require(failure(flapping.record,27,tick)==30000);tick+=1860000;}
-            flapping.record.schedule.stage=0;require(failure(flapping.record,27,tick)==1800000);
+            flapping.record.schedule.stage=0;require(failure(flapping.record,27,tick)==600000);
             std::cout<<"owned_recovery_policy=passed; SCM=not_tested; SYSTEM=not_tested\n";return 0;
         }catch(...){return 1;}
     }

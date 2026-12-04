@@ -184,6 +184,8 @@ class Store:
             install_mail_reports(db)
             from .endpoint_purge import install as install_purge
             install_purge(db)
+            from .audit_retention import install as install_retention
+            install_retention(db)
             columns={r[1] for r in db.execute('PRAGMA table_info(devices)')}
             db.execute('CREATE TABLE IF NOT EXISTS heartbeat_only_periods('
                        'device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, '
@@ -274,6 +276,25 @@ class Store:
         if db.execute('SELECT 1 FROM endpoint_purges WHERE device_id=?',(device_id,)).fetchone():
             raise ValueError('此端點已要求永久刪除，拒絕新增資料')
         event_id = event_id or secrets.token_hex(16)
+        if event_id.startswith(('security-process-','security-file-','applocker-','win-')):
+            from .windows_events import record_ids
+            from .event_storage import enabled, encode_id
+            ids = record_ids(device_id,kind,details,occurred)
+            if ids and event_id in ids:
+                legacy, event_id = ids
+                daily = getattr(db,'guarddesk_store',None) is not None and enabled(db)
+                table = 'events_legacy' if daily else 'events'
+                if (db.execute(f'SELECT 1 FROM {table} WHERE event_id=? AND device_id=?',(legacy,device_id)).fetchone()
+                        or daily and db.execute('SELECT 1 FROM event_catalog c JOIN event_terms t ON c.device_id=t.id '
+                                                'WHERE c.event_id=? AND t.value=?',(encode_id(legacy),device_id)).fetchone()
+                        or db.execute('SELECT 1 FROM event_archive_links WHERE event_key=? AND device_key=?',
+                                      (digest(legacy),digest(device_id))).fetchone()):
+                    return
+        archived = db.execute('SELECT device_key FROM event_archive_links WHERE event_key=?', (digest(event_id),)).fetchone()
+        if archived:
+            if archived[0] != digest(device_id):
+                raise ValueError("事件識別碼衝突")
+            return
         from .event_storage import enabled,append
         if getattr(db,'guarddesk_store',None) is not None and enabled(db):
             return append(db,device_id,kind,severity,details,event_id,occurred)
@@ -300,7 +321,7 @@ class Store:
             previous = "0" * 64
             count = 0
             deleted=0
-            for row in db.execute("SELECT id,prev_hash,hash,0 erased FROM events UNION ALL SELECT id,prev_hash,hash,1 FROM event_deletions ORDER BY id"):
+            for row in db.execute("SELECT id,prev_hash,hash,0 erased FROM events UNION ALL SELECT id,prev_hash,hash,1 FROM event_removed_links ORDER BY id"):
                 if row['erased']:
                     if row['prev_hash']!=previous:return {'valid':False,'checked':count,'broken_at':row['id']}
                     previous=row['hash'];deleted+=1;continue

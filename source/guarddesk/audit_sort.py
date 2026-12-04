@@ -8,10 +8,53 @@ import shutil
 import time
 from .event_storage import head
 from .endpoint_purge import serialized
+from .file_access import shell_metadata_stream
 
 FIELDS=('process','path','destination','user','browser','title','url','upload_path')
 METADATA={'id':'e.id','occurred':'e.occurred','received':'e.received',
           'device':"COALESCE(d.name,'管理中心') COLLATE NOCASE",'kind':'e.kind COLLATE NOCASE'}
+
+# Classify file access by the target path. The cached
+# display path falls back to the URL for events without a file path.
+OPEN_KINDS = ('file.opened', 'file.open_requested')
+_OPEN_KINDS_SQL = str(OPEN_KINDS)
+_PROGRAM_SUFFIXES = ('.exe','.com','.scr','.dll','.sys','.ocx','.cpl')
+_UNINDEXED_OPEN_LIMIT = 64
+APPLICATION_CANDIDATES = f"(e.family='application' OR (e.family='file' AND e.kind IN {_OPEN_KINDS_SQL}))"
+_TARGET_PATH_SQL = f"""coalesce(
+        (SELECT CASE WHEN sk.path=sk.url AND substr(rtrim(sv.value,' .'),-4) COLLATE NOCASE IN {(*_PROGRAM_SUFFIXES,'data','.lnk')}
+                     THEN NULL ELSE sv.value END
+         FROM audit_sort_rows sk JOIN audit_sort_values sv ON sv.id=sk.path WHERE sk.id=e.id),
+        (SELECT coalesce(nullif(json_extract(details,'$.source_path'),''),json_extract(details,'$.path'))
+         FROM events WHERE id=e.id), '')"""
+OPEN_PATH_FILTERS = {
+    'documents': f"(e.kind NOT IN {_OPEN_KINDS_SQL} OR gd_document_target({_TARGET_PATH_SQL},e.severity))",
+    'applications': f"(e.family='application' OR substr(rtrim({_TARGET_PATH_SQL},' .'),-4) COLLATE NOCASE='.exe')",
+}
+
+def document_target(path,severity):
+    if not isinstance(path,str):
+        return True
+    suffix = path.rstrip(' .')[-4:].lower()
+    return suffix not in _PROGRAM_SUFFIXES and (severity!='info' or (suffix != '.lnk' and not shell_metadata_stream(path)))
+
+
+def open_paths_ready(db, clause, values, person_join, time_filtered):
+    """Small incoming batches can use their original paths before the index catches up."""
+    coverage = state(db)
+    headers = 'event_headers_time' if time_filtered else 'event_headers'
+    remaining = _UNINDEXED_OPEN_LIMIT
+    for op, bound in (('<', coverage['low_id']), ('>', coverage['high_id'])):
+        if op == '<' and bound <= 1:
+            continue
+        if op == '>' and bound >= head(db)[0]:
+            continue
+        sql = (f'SELECT 1 FROM {headers} e {person_join}{clause} AND e.id{op}? '
+               f'AND e.kind IN {_OPEN_KINDS_SQL} LIMIT ?')
+        remaining -= len(db.execute(sql, (*values, bound, remaining + 1)).fetchall())
+        if remaining < 0:
+            return False, {**coverage, 'purpose':'sort'}
+    return True, {}
 
 def validate(field,direction):
     if field not in (*METADATA,*FIELDS) or direction not in ('asc','desc'):

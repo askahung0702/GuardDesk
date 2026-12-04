@@ -70,7 +70,7 @@ def main():
         report['owned_recovery_cases']=['three_fast_retries_then_slow_retries','recurring_crash_after_stability','stop_cancels_wait','simultaneous_stop_keeps_security_hold',
             'worker_recovers','antimalware_no_retry','invalid_image_no_retry','normal_zero_exit_no_retry','clock_rollback_rebased',
             'interrupted_same_boot_charges_once','confirmed_boot_exempt','reserved_wait_resumes','memory_pressure_bounded',
-            'two_independent_progress_handles','watchdog_lane_timeout_and_stability','legacy_journal_upgrade_and_old_reader','state_roundtrip','parent_pin_allows_write_but_denies_delete','single_writer','torn_latest_slot_retains_previous_active_state',
+            'two_independent_progress_handles','watchdog_lane_timeout_and_stability','legacy_journal_upgrade_and_old_reader','shorten_existing_fourth_retry_without_restarting_its_clock','state_roundtrip','parent_pin_allows_write_but_denies_delete','single_writer','torn_latest_slot_retains_previous_active_state',
             'persisted_security_marker','hold_roundtrip','hardlink_rejected','corruption_preserved']
         report['owned_recovery_process_cases']=['actual_child_failure_twice_then_normal_exit','actual_stop_event_cancels_wait']
         report['owned_watchdog_cases']=['observe_default','observe_toggle_live','legacy_worker','one_lane_healthy',

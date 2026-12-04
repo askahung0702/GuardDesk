@@ -3,6 +3,21 @@
 #include <cassert>
 #include <cstdio>
 int main(){
+    const std::wstring doc=LR"(\\example.test\dfs\OF\report.docx)";
+    for(auto raw:{LR"(\Device\Mup\example.test\dfs\OF\report.docx)",
+                  LR"(\Device\Mup\DfsClient\;G:000000000016c7d3\example.test\dfs\OF\report.docx)",
+                  LR"(\Device\LanmanRedirector\;G:0000000000123456\example.test\dfs\OF\report.docx)",
+                  LR"(\Device\Mup\;LanmanRedirector\;W:00000000000000ab\example.test\dfs\OF\report.docx)",
+                  LR"(\Device\DfsClient\example.test\dfs\OF\report.docx)",
+                  LR"(\\?\UNC\example.test\dfs\OF\report.docx)",doc.c_str()}){
+        std::wstring path=raw;assert(networkDocumentName(path)&&path==doc);
+    }
+    for(auto raw:{LR"(\Device\Mup\;WebDavRedirector\host\docs\x)",LR"(\Device\Mup\;G:invalid\host\docs\x)",
+                  LR"(\Device\Mup\host@SSL\DavWWWRoot\x)",LR"(\\host\IPC$\pipe\x)",LR"(\\host\pipe\x)",
+                  LR"(\\tsclient\c\x)",LR"(\\host\docs)",LR"(\\host\docs\)",LR"(\\.\pipe\x)",
+                  LR"(\Device\Muppet\host\docs\x)",LR"(\Device\HarddiskVolume1\Docs\x)"}){
+        std::wstring path=raw;assert(!networkDocumentName(path));
+    }
     assert(contentSizeInfo(69,20));
     assert(!contentSizeInfo(69,4));assert(!contentSizeInfo(69,19));assert(!contentSizeInfo(74,20));
     Record r={};r.op=69;r.pid=123;r.bytes=0;

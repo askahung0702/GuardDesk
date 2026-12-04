@@ -103,7 +103,8 @@ struct ProgressHealth {
     }
 };
 struct Record : LegacyRecord { Schedule schedule{}; };
-constexpr std::array<std::uint32_t,6> delays{30000,60000,300000,1800000,7200000,21600000};
+constexpr std::uint32_t legacy_fourth_delay_ms=1800000;
+constexpr std::array<std::uint32_t,6> delays{30000,60000,300000,600000,7200000,21600000};
 inline void align_clock(Record& r,std::uint64_t now){
     if(now>=r.updated)return;
     const auto delta=r.updated-now;

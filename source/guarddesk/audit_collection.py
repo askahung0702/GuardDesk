@@ -111,3 +111,15 @@ def domain_visit_id(device_id, occurred, details):
     scope = {**details, 'user': details['user'].casefold(), 'browser': details['browser'].casefold(),
              'domain': details['domain'].lower()}
     return 'domain-visit-' + digest(canonical([device_id, int(occurred), scope]))
+
+
+def detailed_visit_id(device_id, occurred, details):
+    """The saved Chromium row is shared by logons reading the same user profile."""
+    if (not device_id or details.get('source') != 'browser_history' or details.get('coverage') != 'saved_visit'
+            or type(details.get('visit_id')) is not int or details['visit_id'] <= 0
+            or type(occurred) not in (int, float) or not 0 <= occurred <= 253402300799
+            or not all(isinstance(details.get(k),str) and details[k] for k in ('user','browser','profile','url'))):
+        return None
+    return 'history-' + digest(canonical([device_id, details['user'].casefold(), details['browser'].casefold(),
+                                          details['profile'], details['visit_id'], round(occurred*1_000_000),
+                                          details['url']]))

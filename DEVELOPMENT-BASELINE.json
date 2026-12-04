@@ -2,8 +2,8 @@
   "format": 1,
   "workflow": "management-build-v1-public-source",
   "accepted_baseline": "CURRENT-BASELINE.json",
-  "accepted_version": "0.4.139",
-  "accepted_revision": "001",
+  "accepted_version": "0.4.145",
+  "accepted_revision": "002",
   "source": "source",
   "generated_stage": "runtime/remote-next-src",
   "build_entry": "Build-Management.cmd",
@@ -16,5 +16,5 @@
   "automatic_install_or_deploy": false,
   "formal_release_allowed": false,
   "public_source_is_sanitized": true,
-  "upstream_source_revision": 1796
+  "upstream_source_revision": 1799
 }

@@ -83,6 +83,52 @@ class BrowserHistoryTest(unittest.TestCase):
         self.assertEqual(waits, [30, 10])
         self.assertEqual(sorted(event['details']['visit_id'] for event in self.events()), [1, 2])
 
+    def test_detailed_visits_shared_by_two_logons_keep_one_center_id_per_saved_visit(self):
+        from types import SimpleNamespace
+        from guarddesk.machine_agent import Router
+        from guarddesk.server import Handler
+        from guarddesk.store import Store, digest
+        center = Store(self.root/'receipt-test.sqlite3')
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(store=center)
+        handler.client_address = ('fixture',0)
+        handler.headers = {'Authorization':'Bearer synthetic'}
+        peer = {'session':1,'sid':'S-1-5-21-11','logon':10}
+        machine_config = self.root/'machine.json'
+        machine_config.write_bytes(self.config.read_bytes())
+        with center.connect() as db:
+            db.execute("INSERT INTO devices(id,name,department,token,last_seen) VALUES ('fixture','fixture','',?,0)",
+                       (digest('synthetic'),))
+        other_config = self.root/'second-logon.json'
+        other_config.write_bytes(self.config.read_bytes())
+        other = Agent(other_config)
+        other_reader = BrowserHistory(other)
+        other_reader.user = self.collector.user
+        session = dict(generation='first', since=1, detailed_since=1)
+        policy = dict(DEFAULT_POLICY, browser_audit=True, browser_visit_detail='detailed')
+        with other.db() as db:
+            db.execute("INSERT INTO state VALUES ('policy',?)", (canonical(dict(version=1,body=policy)),))
+        stamp = time.time()-5
+        visit(self.history, 1, occurred=stamp)
+        visit(self.history, 2, occurred=stamp)
+        on_wire = []
+        def post(path,body):
+            with center.connect() as db:
+                reply, _, _ = handler.route(db, 'POST',path,body)
+            on_wire.extend(body['events'])
+            return reply
+        for n, (reader, gen) in enumerate(((self.collector,'first'), (other_reader,'second')), 1):
+            peer.update(session=n,logon=10*n)
+            router = Router(Agent(machine_config),lambda:{n:{**peer,'account':self.collector.user}},post)
+            def dispatch(path,body):
+                return router.dispatch(dict(path=path, body=body), peer)
+            reader.read_profile('chrome','Default',self.history,{**session,'generation':gen},policy)
+            with patch.object(reader.agent,'call',dispatch):
+                self.assertEqual(reader.agent.flush()['sent'],2)
+        self.assertEqual([e['details']['visit_id'] for e in on_wire],[1,2])
+        with center.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='web.navigation'").fetchone()[0],2)
+
     @patch('time.time', return_value=1_750_000_000)
     def test_domain_mode_drops_sensitive_fields_before_persistence_and_retry(self, clock):
         self.policy(True, 'domain')

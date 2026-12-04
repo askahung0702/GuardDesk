@@ -2,12 +2,14 @@
 import hashlib
 import json
 import logging
+import math
 import random
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 
 from .document_writes import excluded_unconfirmed_write
+from .file_access import ACCESS_BURST, ACCESS_SECOND, access_identity, security_shortcut_access, shell_shortcut_access
 from .file_exclusions import TMP_FILE_RULE, excluded_activity, tmp_file
 from . import audit_collection
 from .serialization import canonical
@@ -88,6 +90,8 @@ class UploadSchedule:
 def native_document_observation(kind, details):
     if details.get('source') != 'windows_etw_file_io' or not details.get('path'):
         return False
+    if kind == 'file.opened' and details.get('deduplication') in (ACCESS_SECOND, ACCESS_BURST):
+        return access_identity(details) is not None
     if not all(type(details.get(k)) is int and details[k] > 0 for k in ('native_open_id', 'process_id')):
         return False
     if kind == 'file.opened':
@@ -100,13 +104,31 @@ def native_document_observation(kind, details):
             and bool(details.get('destination_path')))
 
 
+def access_second_key(occurred, details):
+    identity = access_identity(details)
+    last = details.get('last_access_observed', occurred)
+    if (identity is None or type(occurred) not in (int, float) or type(last) not in (int, float)
+            or not math.isfinite(occurred) or not math.isfinite(last) or math.floor(last) != math.floor(occurred)):
+        return None
+    return 'obs:' + hashlib.sha256(canonical([ACCESS_SECOND, math.floor(occurred), identity]).encode()).hexdigest()
+
+
 def evidence_key(kind,severity,occurred,details):
+    if kind == 'file.opened' and severity == 'info' and details.get('deduplication') == ACCESS_SECOND:
+        key = access_second_key(occurred, details)
+        if key is not None:
+            return key
+    if kind == 'file.opened' and severity=='info' and details.get('deduplication')==ACCESS_BURST:
+        identity = access_identity(details)
+        last = details.get('last_access_observed')
+        if (identity is not None and type(last) in (int,float) and 0 < last-occurred < 1
+                and math.floor(last) == math.floor(occurred)+1):
+            return 'obs:' + hashlib.sha256(canonical([ACCESS_BURST,math.floor(occurred),identity]).encode()).hexdigest()
     return 'obs:' + hashlib.sha256(canonical([kind,severity,occurred,details]).encode()).hexdigest()
 
 
 def document_event_keys(device_id, kind, occurred, details):
     if device_id and native_document_observation(kind, details):
-        # Include the exact observation time and evidence, never round file activity to seconds.
         key=canonical([device_id,evidence_key(kind,'info',occurred,details)])
         return hashlib.sha256(key.encode()).hexdigest()[:32],key
     return None,None
@@ -147,13 +169,14 @@ def queued_policy(db):
 
 
 def prepare(db, rows, device_id):
-    """Reserve the first wire ID before I/O so a lost ACK or restart retries the same ID."""
+    """Resolve existing receipts across the selected batch before reserving new wire IDs."""
     now = time.time()
-    outgoing = []
+    outgoing = {}
     keys = {}
     local_keys = {}
     excluded_ids = []
     policy_packet = None
+    eligible = []
     db.execute('BEGIN IMMEDIATE')
     for local_id, payload in rows:
         event = json.loads(payload)
@@ -177,18 +200,38 @@ def prepare(db, rows, device_id):
             if event['details'] is None or audit_collection.excluded_stop(kind, event['severity'], details, policy):
                 excluded_ids.append((local_id,))
                 continue
-        if excluded_unconfirmed_write(event['kind'], event['severity'], event['details']):
+        if (excluded_unconfirmed_write(kind, event['severity'], details) or event['severity']=='info'
+                and ((kind=='file.opened' and shell_shortcut_access(details)) or security_shortcut_access(kind,details))):
             excluded_ids.append((local_id,))
             continue
         identity = observation(event, device_id)
         key = canonical([device_id, identity])
+        if kind == 'file.opened' and event['severity'] == 'info' and details.get('deduplication') != ACCESS_SECOND:
+            shared = access_second_key(event['occurred'], details)
+            if shared is not None:
+                shared_key = canonical([device_id, shared])
+                db.execute('INSERT INTO upload_receipts(observation,wire_id,acknowledged) '
+                           'SELECT ?,wire_id,acknowledged FROM upload_receipts WHERE observation=? '
+                           'AND (acknowledged IS NULL OR acknowledged BETWEEN ? AND ?) '
+                           'ON CONFLICT(observation) DO UPDATE SET wire_id=excluded.wire_id,acknowledged=excluded.acknowledged '
+                           'WHERE upload_receipts.acknowledged NOT BETWEEN ? AND ? OR '
+                           '(upload_receipts.acknowledged IS NULL AND excluded.acknowledged IS NOT NULL)',
+                           (shared_key,key,now-RECEIPT_SECONDS,now,now-RECEIPT_SECONDS,now))
+                db.execute('DELETE FROM upload_receipts WHERE observation=? AND acknowledged IS NULL', (key,))
+                identity, key = shared, shared_key
+        eligible.append((local_id, event, identity, key))
+    acknowledged = set()
+    for local_id, event, identity, key in eligible:
         local_keys[local_id] = key
         if key in keys:
+            if local_id == keys[key] and local_id in outgoing:
+                outgoing[local_id] = event
             continue
         receipt = db.execute('SELECT wire_id,acknowledged FROM upload_receipts WHERE observation=?',
                              (key,)).fetchone()
         if receipt and receipt[1] is not None and now - RECEIPT_SECONDS <= receipt[1] <= now:
             keys[key] = receipt[0]
+            acknowledged.add(receipt[0])
             continue
         if identity.startswith('obs:'):
             if receipt and receipt[1] is None:
@@ -196,17 +239,25 @@ def prepare(db, rows, device_id):
             else:
                 db.execute('INSERT OR REPLACE INTO upload_receipts VALUES (?,?,NULL)', (key, event['event_id']))
         keys[key] = event['event_id']
-        outgoing.append(event)
+        wire_id = event['event_id']
+        if wire_id not in outgoing or local_id == wire_id:
+            outgoing[wire_id] = event
     # Apply the current collection policy to older queued writes before any
     # request. Unsent exclusions should never create an upload receipt.
     if excluded_ids:
         db.executemany('DELETE FROM outbox WHERE event_id=?', excluded_ids)
         db.executemany('DELETE FROM outbox_priority WHERE event_id=?', excluded_ids)
-    return outgoing, keys, local_keys
+    return [event for eid,event in outgoing.items() if eid not in acknowledged], keys, local_keys
 
 
 def confirm(db, keys, accepted):
     stamp = time.time()
+    db.executemany('UPDATE upload_receipts SET acknowledged=? WHERE wire_id=? AND acknowledged IS NULL',
+                   ((stamp,eid) for eid in accepted))
+    remember(db, keys, accepted, stamp)
+
+
+def remember(db, keys, accepted, stamp):
     db.executemany('INSERT OR REPLACE INTO upload_receipts VALUES (?,?,?)',
                    ((key, eid, stamp) for key, eid in keys.items() if eid in accepted))
     db.execute('DELETE FROM upload_receipts WHERE rowid IN (SELECT rowid FROM upload_receipts '

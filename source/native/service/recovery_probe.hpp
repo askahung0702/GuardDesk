@@ -37,6 +37,37 @@ inline int recovery_store_probe(const std::filesystem::path& root){
             check(DeleteFileW(path.c_str()) && DeleteFileW((root/L"service-recovery-schedule.bin").c_str()));
         }
         {
+            stage=7;
+            const auto reserved=now();
+            const BootId boot{1};
+            {
+                Store previous(root,did);
+                for(unsigned i=0;i<4;++i)failure(previous.record,1067,reserved);
+                check(previous.record.schedule.stage==4);
+                previous.record.schedule.delay_ms=1817006;
+                previous.record.schedule.armed_awake=50000;
+                previous.record.schedule.boot=boot;
+                previous.save();
+            }
+            {
+                Store current(root,did,true);
+                const auto& r=current.record;
+                check(r.phase==waiting && r.attempts==3 && r.last_error==1067 && r.updated==reserved);
+                check(r.schedule.stage==4 && r.schedule.delay_ms==605668 && r.schedule.armed_awake==50000);
+                check(remaining_delay(r,reserved+480000,530000,boot)==125668);
+                check(remaining_delay(r,reserved+610000,1000,BootId{2})==0);
+            }
+            {
+                Store reviewed(root,did);
+                reviewed.record.attempts=0;reviewed.record.retry_at={};
+                reviewed.record.schedule.delay_ms=legacy_fourth_delay_ms;
+                reviewed.save();
+                Store read(root,did,true);
+                check(read.record.schedule.delay_ms==1800000);
+            }
+            check(DeleteFileW(path.c_str()) && DeleteFileW((root/L"service-recovery-schedule.bin").c_str()));
+        }
+        {
             stage=1;
             Store state(root,did);
             // Pinning parent identity must not block unrelated legitimate
@@ -90,7 +121,7 @@ inline int recovery_store_probe(const std::filesystem::path& root){
         bool rejected=false;try{Store state(root,did);}catch(...){rejected=true;}check(rejected);
         check(std::filesystem::file_size(path)==2*sizeof(LegacyRecord)); // Invalid state was preserved, not reset.
         check(DeleteFileW(path.c_str())!=FALSE);
-        std::cout<<"owned_recovery_store=passed; cases=9; SYSTEM=not_tested\n";return 0;
+        std::cout<<"owned_recovery_store=passed; cases=10; SYSTEM=not_tested\n";return 0;
     }catch(const std::exception& error){std::cout<<"owned_recovery_store_failed_stage="<<stage<<" winerror="<<GetLastError()<<" reason="<<error.what()<<"\n"<<std::flush;return 1;}
 }
 #endif

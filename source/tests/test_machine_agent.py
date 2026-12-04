@@ -38,6 +38,32 @@ class MachineFixture(unittest.TestCase):
 
 
 class MachineAgentTest(MachineFixture):
+    def test_saved_visits_retry_only_unconfirmed_and_isolate_other_accounts(self):
+        base = dict(source='browser_history',coverage='saved_visit',user='forged',browser='chrome',
+                    profile='Default',url='https://fixture.test/doc')
+        def item(n):
+            return dict(event_id=f'browser-{n}',kind='web.navigation',severity='info',occurred=100.5,
+                        details={**base,'visit_id':n})
+        path='/api/agent/events'
+        events={'events':[item(1),item(2)]}
+        normal=self.router.online_call
+        for invalid in ({'accepted':['unrequested']},{'accepted':['browser-1','browser-1']}):
+            self.router.online_call=Mock(return_value=invalid)
+            with self.assertRaises(ConnectionError):self.dispatch(path,events)
+        self.router.online_call=Mock(return_value={'accepted':['browser-1']})
+        self.assertEqual(self.dispatch(path,events),{'accepted':['browser-1']})
+        def slow(route,body):
+            with self.assertRaises(ConnectionError):self.dispatch(path,events)
+            return normal(route,body)
+        self.router.online_call=slow
+        self.assertEqual(self.dispatch(path,events),{'accepted':['browser-1','browser-2']})
+        self.assertEqual([e['event_id'] for e in self.calls[-1][1]['events']],['browser-2'])
+        self.router=Router(self.agent,lambda:self.states,normal)
+        self.assertEqual(self.dispatch(path,events),{'accepted':['browser-1','browser-2']})
+        self.assertEqual(len(self.calls),1)
+        self.dispatch(path,events,sid=2)
+        self.assertEqual(len(self.calls[-1][1]['events']),2)
+
     def test_center_receipt_bound_to_device_version_session_and_logon(self):
         from guarddesk import __version__
         from guarddesk.machine_agent_session import center_heartbeat

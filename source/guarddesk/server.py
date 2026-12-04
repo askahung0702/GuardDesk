@@ -63,7 +63,9 @@ class Server(ThreadingHTTPServer):
         self.store, self.tls = store, tls
         if shared:self.store.share_ingestion(shared.store)
         from .event_storage import DayWriter
-        self.storage_writer=DayWriter();self.store.storage_writer=self.storage_writer
+        self.owns_storage_writer=shared is None
+        self.storage_writer=shared.storage_writer if shared else DayWriter()
+        self.store.storage_writer=self.storage_writer
         self.attempts, self.attempt_lock = {}, threading.Lock()
         self.remote_memory=shared.remote_memory if shared else {}
         self.remote_lock=shared.remote_lock if shared else threading.Lock()
@@ -167,7 +169,7 @@ class Server(ThreadingHTTPServer):
             self.audit_service.archive.thread.join()
         if getattr(self,'owns_mail_worker',False) and self.mail_worker.thread.is_alive():self.mail_worker.thread.join()
         if getattr(self,'owns_search_index',False) and self.search_index.thread.is_alive():self.search_index.thread.join()
-        self.storage_writer.close()
+        if self.owns_storage_writer:self.storage_writer.close()
         if getattr(self,'database_lease',None):self.database_lease.close();self.database_lease=None
 
 
@@ -1030,7 +1032,16 @@ class Handler(BaseHTTPRequestHandler):
                     return {'state':'working'},headers,mime
             if method=='GET' and path=='/api/audit/summary':return audit_reports.summary(db,parse_qs(urlsplit(self.path).query),self.server.audit_service.error),headers,mime
             if user['role']!='admin':raise APIError(403,'僅 MIS 管理員可管理備份')
-            if method=='GET' and path=='/api/audit/exports':return audit_archive.export_catalog(db,self.server.audit_service.archive.root),headers,mime
+            from . import audit_retention
+            if method=='GET' and path=='/api/audit/exports':
+                return {**audit_archive.export_catalog(db,self.server.audit_service.archive.root),
+                        'retention':audit_retention.catalog(db,self.server.store.path)},headers,mime
+            if method=='POST' and path=='/api/audit/retention/alert':
+                return audit_retention.save_alert(db,user['username'],body),headers,mime
+            if method=='POST' and path=='/api/audit/retention':
+                return audit_retention.create(db,user['username'],body),headers,mime
+            if method=='POST' and path=='/api/audit/retention/retry':
+                return audit_retention.retry(db,user['username'],body),headers,mime
             if method=='POST' and path=='/api/audit/exports':return audit_archive.create_job(db,user['username'],body),headers,mime
             if method=='POST' and path=='/api/audit/exports/cancel':return audit_archive.cancel_job(db,user['username'],body.get('id')),headers,mime
             raise APIError(404,'找不到稽核總表／備份功能')
@@ -1139,6 +1150,12 @@ class Handler(BaseHTTPRequestHandler):
             severity = query.get("severity", [""])[0]
             device_id = query.get("device", [""])[0]
             category=query.get('category',[''])[0];kind=query.get('kind',[''])[0]
+            path_filter = audit_sort.OPEN_PATH_FILTERS.get(category) if not kind or kind in audit_sort.OPEN_KINDS else None
+            if path_filter and category=='documents':
+                db.create_function('gd_document_target',2,audit_sort.document_target,deterministic=True)
+            if path_filter and not db.in_transaction:
+                # Keep index coverage, path classification, totals and page rows in one WAL snapshot.
+                db.execute('BEGIN')
             categories={'applications':'application.','web':'web.','uploads':'web.upload_','files':'file.','remote':'remote.','documents':None}
             if category and category not in categories:raise APIError(400,'日誌分類不正確')
             start=query.get('start',[''])[0];end=query.get('end',[''])[0]
@@ -1160,6 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if category:
                 if category=='documents':clauses.append("e.family IN ('file','uploads')")
+                elif category=='applications' and path_filter:clauses.append(audit_sort.APPLICATION_CANDIDATES)
                 else:
                     clauses.append('e.family=?');values.append({'applications':'application','web':'web','uploads':'uploads','files':'file','remote':'remote'}[category])
             if category=='web':clauses.append("NOT (e.kind>='web.upload_' AND e.kind<'web.upload`')")
@@ -1200,19 +1218,26 @@ class Handler(BaseHTTPRequestHandler):
                 elif before!=snapshot+1:anchor=before
             clause='WHERE '+' AND '.join(clauses) if clauses else ''
             values=tuple(values)
-            if term or sort!='id' or direction!='desc':
-                from . import audit_search
+            ordered_search = bool(term) or sort!='id' or direction!='desc'
+            if ordered_search or path_filter:
                 from . import audit_search_index
                 narrow=bool(start and 0<end-start<=31*86400)
                 index_ready,index_state=audit_search_index.ready(db,clause,values,person_join,narrow) if term else (True,{})
                 sort_ready,sort_state=audit_sort.ready(db,clause,values,person_join,narrow) if sort in audit_sort.FIELDS else (True,{})
                 if not sort_ready:index_state=sort_state
+                if path_filter and sort_ready:
+                    sort_ready, paths_state = audit_sort.open_paths_ready(db,clause,values,person_join,narrow)
+                    if not sort_ready:index_state=paths_state
                 request_id=query.get('request_id',[''])[0]
                 if request_id and (len(request_id)!=32 or any(c not in '0123456789abcdef' for c in request_id)):raise APIError(400,'搜尋識別碼不正確')
                 if not sort_ready or (request_id and not index_ready):
                     self.server.search_index.request()
                     if path.endswith('csv'):raise APIError(409,'排序／搜尋索引仍在背景準備，請先完成畫面查詢後再匯出')
                     return {'search_pending':True,'search_index':{**index_state,'error':self.server.search_index.error},'search_cursor':pagination.encode(cursor_key,user['token'],filter_id,snapshot,before) if cursor_mode else None},headers,mime
+                if path_filter:
+                    clause += ' AND ' + path_filter
+            if ordered_search:
+                from . import audit_search
                 registry=self.server.event_search_registry;cancel=None
                 if request_id:
                     try:cancel=registry.start(user['token'],request_id)

@@ -60,6 +60,7 @@ class Router:
         self.inventory = {}
         self.ready = {}
         self.heartbeat_receipts = {}
+        self.visit_upload = threading.Lock()
         self.removal = None
         import secrets
         self.generation = secrets.token_hex(16)
@@ -113,17 +114,36 @@ class Router:
             events = body.get('events')
             if set(body) != {'events'} or not isinstance(events, list) or len(events) > 100:
                 raise ValueError('Invalid session event batch')
+            visits = {}
+            ids = set()
             for event in events:
                 if not isinstance(event, dict) or not isinstance(event.get('details'), dict):
                     raise ValueError('Invalid session event')
                 if not str(event.get('kind', '')).startswith(('file.', 'web.', 'application.', 'agent.', 'export.')):
                     raise PermissionError('Event kind unavailable to session')
+                eid = event.get('event_id')
+                if not isinstance(eid,str) or not 0 < len(eid) <= 100 or eid in ids:
+                    raise ValueError('Invalid session event identity')
+                ids.add(eid)
                 event['details'].update(reporting_account=state['account'],user_session_id=peer['session'],
                                         collection_scope='machine_user_session')
                 # A directory notification has no actor. A reporting user's
                 # SID must never turn an unknown filesystem actor into A/B.
                 if event['kind'].startswith('web.') or event['kind']=='file.web_handoff':
                     event['details']['user']=state['account']
+                if event['kind']=='web.navigation' and event.get('severity')=='info':
+                    from .audit_collection import detailed_visit_id, domain_visit_id
+                    from .serialization import canonical
+                    details = {k:v for k,v in event['details'].items()
+                               if k not in ('reporting_account','collection_scope','user_session_id')}
+                    occurred = event.get('occurred')
+                    if type(occurred) in (int,float) and 0 <= occurred <= 253402300799:
+                        device = self.agent.config['device_id']
+                        visit = detailed_visit_id(device,occurred,details) or domain_visit_id(device,occurred,details)
+                        if visit is not None:
+                            visits[event['event_id']] = canonical(['session_visit', device, peer['sid'], visit])
+            if visits:
+                return self.forward_visits(events, visits)
         elif path == '/api/agent/heartbeat':
             body.pop('native_idle_revision',None)
             if body.get('idle_heartbeat') is True or getattr(self.agent,'idle_revision',0):
@@ -176,6 +196,45 @@ class Router:
         elif path.startswith('/api/agent/remote/'):
             return self.remote(path, body, peer, state)
         return self.online_call(path, body)
+
+    def forward_visits(self, events, visits):
+        """Two logons can observe one on-disk browser visit through separate outboxes."""
+        from . import event_upload
+        if not self.visit_upload.acquire(blocking=False):
+            raise ConnectionError('另一個登入工作階段正在回傳瀏覽紀錄')
+        try:
+            mapped, first, known, outgoing = {}, {}, set(), []
+            now = time.time()
+            with self.agent.db() as db:
+                for event in events:
+                    eid = event['event_id']
+                    key = visits.get(eid)
+                    if key is not None:
+                        if key in first:
+                            mapped[eid] = first[key]
+                            continue
+                        receipt = db.execute('SELECT 1 FROM upload_receipts WHERE observation=? '
+                                             'AND acknowledged BETWEEN ? AND ?', (key,now-event_upload.RECEIPT_SECONDS,now)).fetchone()
+                        first[key] = eid
+                        if receipt:
+                            known.add(eid)
+                            continue
+                    outgoing.append(event)
+            accepted = set()
+            if outgoing:
+                reply = self.online_call('/api/agent/events', {'events':outgoing})
+                ids = reply.get('accepted') if isinstance(reply,dict) else None
+                expected = {e['event_id'] for e in outgoing}
+                if (not isinstance(ids,list) or len(ids)>len(expected) or not all(isinstance(e,str) for e in ids)
+                        or len(set(ids))!=len(ids) or not set(ids)<=expected):
+                    raise ConnectionError('管理中心事件回覆不正確')
+                accepted.update(ids)
+                with self.agent.db() as db:
+                    event_upload.remember(db,first,accepted,time.time())
+            received = known | accepted
+            return {'accepted':[e['event_id'] for e in events if mapped.get(e['event_id'],e['event_id']) in received]}
+        finally:
+            self.visit_upload.release()
 
     def forward_session_heartbeat(self, peer, body):
         # A local heartbeat attempt is useful for supervisor diagnostics even

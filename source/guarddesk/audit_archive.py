@@ -47,6 +47,7 @@ def sha_file(path):
 def manifest_write(path,value):
     data=(canonical(value)+'\n').encode('utf-8')
     with ordinary(path).open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+    return hashlib.sha256(data).hexdigest()
 
 
 def safe_csv(value):
@@ -72,6 +73,9 @@ def export_catalog(db,root):
 
 def create_job(db,actor,body):
     from .endpoint_purge import active
+    from .audit_retention import active as retention_active
+    if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+    if retention_active(db):raise AuditError(409,'NAS 封存清理中，完成後再建立匯出')
     if active(db):raise AuditError(409,'端點資料清除中，完成後再建立匯出')
     if set(body)-{'start','end','basis','csv'}:raise AuditError(400,'匯出欄位不正確')
     first,last=dates(body.get('start'),body.get('end'));basis=body.get('basis','occurred');with_csv=body.get('csv',True)
@@ -95,13 +99,16 @@ def cancel_job(db,actor,jid):
     return {'ok':True}
 
 
-def verify_directory(directory,stop=None):
+def verify_directory(directory,stop=None,expected_manifest=None):
     root=ordinary(directory);manifest_path=ordinary(root/'manifest.json')
     if manifest_path.stat().st_size>8*1024*1024:raise AuditError(409,'備份清單過大')
-    manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+    raw_manifest=manifest_path.read_bytes()
+    if expected_manifest and hashlib.sha256(raw_manifest).hexdigest()!=expected_manifest:
+        raise AuditError(409,'NAS 備份清單與原始驗證紀錄不符')
+    manifest=json.loads(raw_manifest)
     if not isinstance(manifest,dict) or manifest.get('format')!=1 or manifest.get('complete') is not True or not isinstance(manifest.get('files'),list) or len(manifest['files'])>20000:raise AuditError(409,'備份清單不完整或格式不正確')
     if type(manifest.get('rows')) is not int or not 0<=manifest['rows']<=10**10 or type(manifest.get('snapshot_id')) is not int or not 0<=manifest['snapshot_id']<=2**63-1:raise AuditError(409,'備份筆數或事件界線不正確')
-    rows=0;seen=set()
+    rows=0;seen=set();content=hashlib.sha256()
     for entry in manifest['files']:
         if not isinstance(entry,dict) or type(entry.get('bytes')) is not int or not 0<=entry['bytes']<=MAX_EXPORT_BYTES or not isinstance(entry.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',entry['sha256']):raise AuditError(409,'備份檔案清單不正確')
         name=entry.get('path','')
@@ -119,11 +126,14 @@ def verify_directory(directory,stop=None):
                     try:valid=isinstance(row,dict) and event_hash_valid(row)
                     except (KeyError,TypeError,ValueError):valid=False
                     if not valid:raise AuditError(409,'原始事件雜湊驗證失敗')
+                    content.update(line)
                     count+=1
                     if count>entry['rows']:raise AuditError(409,'備份事件數量不符')
             if count!=entry['rows']:raise AuditError(409,'備份事件數量不符')
             rows+=count
     if rows!=manifest['rows']:raise AuditError(409,'備份總筆數不符')
+    if 'rows_sha256' in manifest and content.hexdigest()!=manifest['rows_sha256']:
+        raise AuditError(409,'備份事件內容與來源不符')
     return {'valid':True,'files':len(seen),'rows':rows,'snapshot_id':manifest['snapshot_id'],'scope':'file_sha256_and_each_exported_event_hash_not_complete_database_chain'}
 
 
@@ -138,6 +148,7 @@ class ArchiveWorker:
         if self.thread.is_alive():self.thread.join(3)
 
     def _run(self):
+        from .audit_retention import process
         with background_work():
             while not self.stop.is_set():
                 try:
@@ -159,6 +170,7 @@ class ArchiveWorker:
                             self.pending_failure=(job,error)
                             self._record_failure(job,error);self.pending_failure=None
                         continue
+                    if process(self):continue
                 except sqlite3.Error:pass
                 self.wake.wait(2);self.wake.clear()
 
@@ -176,12 +188,24 @@ class ArchiveWorker:
     def export(self,job):
         private_folder(self.root);target=self.root/job['id']
         if os.path.lexists(target):raise AuditError(409,'此工作已有資料夾，保留原檔，請建立新工作')
-        private_folder(target);params=json.loads(job['parameters']);first,last=dates(params['start'],params['end']);basis=params['basis']
+        private_folder(target)
+        stop=lambda:self.cancelled(job['id'])
+        def update(total,disk_bytes):
+            with self.store.connect() as db:db.execute('UPDATE audit_exports SET rows=?,bytes=?,updated=? WHERE id=?',(total,disk_bytes,time.time(),job['id']))
+        result=self.write_directory(job,target,stop,update=update)
+        return self.write_zip(target,result['files'],result['rows'],result['verification'],stop)
+
+    def write_directory(self,job,target,stop,*,update=None,nas=False):
+        params=json.loads(job['parameters']);first,last=dates(params['start'],params['end']);basis=params['basis']
         if basis not in ('occurred','received'):raise AuditError(400,'匯出基準不正確')
-        files=[];total=0;disk_bytes=0;day=first
+        files=[];total=0;disk_bytes=0;day=first;content=hashlib.sha256()
+        folder_factory=(lambda path:ordinary(path)) if nas else private_folder
         while day<=last:
-            if self.cancelled(job['id']):raise AuditError(409,'工作已中止')
-            month=private_folder(target/day.strftime('%Y%m'));folder=private_folder(month/day.strftime('%Y%m%d'))
+            if stop():raise AuditError(409,'工作已中止')
+            month=folder_factory(target/day.strftime('%Y%m'));folder=folder_factory(month/day.strftime('%Y%m%d'))
+            if nas:
+                month.mkdir()
+                folder.mkdir()
             lo,hi=day_bounds(day);cursor_time=lo;cursor_id=0;part=0;day_rows=0;day_files=[]
             output=None;csv_stream=None;raw=None;part_rows=0;part_bytes=0
             def finish():
@@ -195,7 +219,7 @@ class ArchiveWorker:
                 output=None;csv_stream=None;raw=None
             try:
                 while True:
-                    if self.cancelled(job['id']):raise AuditError(409,'工作已中止')
+                    if stop():raise AuditError(409,'工作已中止')
                     if shutil.disk_usage(target).free<512*1024*1024 or disk_bytes>MAX_EXPORT_BYTES:raise AuditError(409,'備份空間不足或本次超過 64 GiB，請縮小日期區間')
                     with self.store.connect() as db:
                         batch=[dict(r) for r in db.execute('SELECT e.*,COALESCE(d.name,\'管理中心／已移除端點\') device_name FROM events e LEFT JOIN devices d ON e.device_id=d.id WHERE e.'+basis+'>=? AND e.'+basis+'<? AND e.id<=? AND (e.'+basis+'>? OR (e.'+basis+'=? AND e.id>?)) ORDER BY e.'+basis+',e.id LIMIT 128',(lo,hi,job['snapshot_id'],cursor_time,cursor_time,cursor_id))]
@@ -212,12 +236,13 @@ class ArchiveWorker:
                             if params['csv']:
                                 csv_stream=csv_path.open('x',encoding='utf-8-sig',newline='');writer=csv.writer(csv_stream);writer.writerow(['id','event_id','發生時間（台北）','接收時間（台北）','端點','使用者','操作','完整來源路徑','目的地','網址','完整事件','prev_hash','hash'])
                         output.write(data)
+                        if nas:content.update(data)
                         if csv_stream:
                             d=row['details'] if isinstance(row['details'],dict) else {};writer.writerow([safe_csv(v) for v in [row['id'],row['event_id'],local_time(row['occurred']),local_time(row['received']),row['device_name'],d.get('user',d.get('actor','')),row['kind'],d.get('source_path',d.get('path','')),d.get('destination_path',''),d.get('url') or d.get('domain',''),canonical(row['details']),row['prev_hash'],row['hash']]])
                         part_rows+=1;part_bytes+=len(data);total+=1;day_rows+=1
                         cursor_time=row[basis];cursor_id=row['id']
                         if part_rows>=MAX_PART_ROWS or part_bytes>=MAX_PART_BYTES:finish()
-                    with self.store.connect() as db:db.execute('UPDATE audit_exports SET rows=?,bytes=?,updated=? WHERE id=?',(total,disk_bytes,time.time(),job['id']))
+                    if update:update(total,disk_bytes)
                     if self.stop.wait(.01):raise AuditError(409,'Server 正在停止')
                 finish()
             finally:
@@ -231,8 +256,12 @@ class ArchiveWorker:
         manifest={'format':1,'complete':True,'created':time.time(),'timezone':'Asia/Taipei','parameters':params,'rows':total,'files':files,'snapshot_id':job['snapshot_id'],'snapshot_head':job['snapshot_head'],'source_preserved':True,
                   'integrity_scope':'each_exported_row_hash_and_file_sha256; partial_date_range_is_not_complete_database_chain',
                   'late_arrivals':'Events received after snapshot_id are excluded, including older occurred dates; rerun export to include them'}
-        manifest_write(target/'manifest.json',manifest)
-        verification=verify_directory(target,lambda:self.cancelled(job['id']))
+        if nas:manifest['rows_sha256']=content.hexdigest()
+        manifest_sha256=manifest_write(target/'manifest.json',manifest)
+        verification=verify_directory(target,stop,expected_manifest=manifest_sha256)
+        return {'rows':total,'files':files,'verification':verification,'manifest_sha256':manifest_sha256}
+
+    def write_zip(self,target,files,total,verification,stop):
         # Keep ingestion space available while writing the additional ZIP.
         # Deflate can expand incompressible CSV slightly; reserve generously.
         estimated_zip=sum(entry['bytes'] for entry in files)*1.02+1024*1024
@@ -240,7 +269,7 @@ class ArchiveWorker:
         pending=ordinary(target/'archive.zip.partial')
         with zipfile.ZipFile(pending,'x',allowZip64=True,compresslevel=1) as archive:
             for entry in [*files,{'path':'manifest.json'}]:
-                if self.cancelled(job['id']):raise AuditError(409,'工作已中止')
+                if stop():raise AuditError(409,'工作已中止')
                 path=ordinary(target/PurePosixPath(entry['path']))
                 info=zipfile.ZipInfo.from_file(path,entry['path']);info.compress_type=zipfile.ZIP_STORED if str(path).endswith('.gz') else zipfile.ZIP_DEFLATED
                 info._compresslevel=1  # Same pinned CPython level as ZipFile.write.
@@ -249,7 +278,7 @@ class ArchiveWorker:
                     while chunk:=source.read(65536):
                         output.write(chunk);copied+=len(chunk)
                         if copied>=1024*1024:
-                            if self.cancelled(job['id']):raise AuditError(409,'工作已中止')
+                            if stop():raise AuditError(409,'工作已中止')
                             if shutil.disk_usage(target).free<512*1024*1024:raise AuditError(409,'ZIP 寫入期間可用空間不足，停止備份並保留原始日誌')
                             copied=0
         os.replace(pending,target/'archive.zip')

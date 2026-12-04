@@ -7,6 +7,7 @@ queued when capacity returns. This does not impose a new quota on other events.
 """
 import time
 from .event_upload import RECEIPT_SECONDS, document_event_keys
+from .file_access import summarize_access
 MAX_PENDING=4096
 MAX_BATCH=64
 MAX_BUFFER=256
@@ -31,14 +32,14 @@ class CandidateQueue:
         self.report={'status':'idle','pending_limit':MAX_PENDING,'suppressed_candidates_unreported':gap,'native_loss_counter_unreported':loss}
         self.initialized=True
 
-    def add(self,details,occurred,kind='file.copy_candidate'):
+    def add(self,details,occurred,kind='file.copy_candidate', *, access_parts=None):
         if kind not in ('file.opened','file.written','file.copy_candidate'):raise ValueError('Unsupported document event')
         stable_id,receipt_key=document_event_keys(getattr(self.agent,'config',{}).get('device_id'),kind,occurred,details)
         if stable_id in self.buffer_ids:return
         if len(self.buffer)>=MAX_BUFFER:
             self.overflow+=1
             return
-        self.buffer.append((details,occurred,kind,stable_id,receipt_key))
+        self.buffer.append((details,occurred,kind,stable_id,receipt_key,access_parts))
         if stable_id:self.buffer_ids.add(stable_id)
 
     def trace_gap(self,count):self.trace_loss+=max(0,int(count))
@@ -69,17 +70,38 @@ class CandidateQueue:
                         gap=0;loss=0
             accepted=0
             now=time.time()
-            for details,occurred,kind,stable_id,receipt_key in batch:
-                if stable_id and db.execute('SELECT 1 FROM outbox WHERE event_id=? UNION ALL '
-                        'SELECT 1 FROM upload_receipts WHERE observation=? AND acknowledged BETWEEN ? AND ? LIMIT 1',
-                        (stable_id,receipt_key,now-RECEIPT_SECONDS,now)).fetchone():
+            def represented(event_id, key):
+                return event_id and db.execute('SELECT 1 FROM outbox WHERE event_id=? UNION ALL '
+                        'SELECT 1 FROM upload_receipts WHERE observation=? AND '
+                        '((acknowledged IS NULL AND EXISTS (SELECT 1 FROM outbox WHERE event_id=wire_id)) '
+                        'OR acknowledged BETWEEN ? AND ?) LIMIT 1',
+                        (event_id,key,now-RECEIPT_SECONDS,now)).fetchone()
+            device = getattr(self.agent,'config',{}).get('device_id')
+            for details,occurred,kind,stable_id,receipt_key,parts in batch:
+                if represented(stable_id, receipt_key):
                     continue
+                aliases = []
+                if parts and device:
+                    remaining = []
+                    for part in parts:
+                        sample, when = summarize_access([part])
+                        part_id, key = document_event_keys(device,kind,when,sample)
+                        if not represented(part_id, key):
+                            remaining.append(part)
+                            aliases.append(key)
+                    if not remaining:
+                        continue
+                    details, occurred = summarize_access(remaining)
+                    stable_id, receipt_key = document_event_keys(device,kind,occurred,details)
                 if accepted>=available:
                     gap+=1
                     continue
                 kwargs={'event_id':stable_id} if stable_id else {}
                 event_id=self.agent.queue(kind,details,'info',db=db,occurred=occurred,**kwargs)
                 if event_id:
+                    if len(aliases) > 1:
+                        db.executemany('INSERT OR REPLACE INTO upload_receipts VALUES (?,?,NULL)',
+                                       ((key,event_id) for key in aliases))
                     db.execute('INSERT INTO document_copy_outbox VALUES (?)',(event_id,));accepted+=1
             gap+=overflow
             db.execute("INSERT OR REPLACE INTO state VALUES('document_copy_overflow',?)",(str(gap),))

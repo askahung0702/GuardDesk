@@ -1,6 +1,6 @@
 """Complete internal management package. Fail closed; never install or deploy."""
 from pathlib import Path
-import argparse,contextlib,json,msvcrt,os,re,shutil,subprocess,sys,time,uuid
+import argparse,contextlib,hashlib,json,msvcrt,os,re,shutil,subprocess,sys,time,uuid,zipfile
 from worktree import contained,digest,environment,files,python,stage,webrtc_source
 from management_package import verified_download_pool,verified_endpoint_msi,package,publish,scan,verify_zip,write
 from native_inputs import prepare
@@ -109,11 +109,30 @@ def verify_component_outputs(root, product, build, source_before, baseline_befor
         raise ValueError('Source or accepted baseline changed during build')
 
 
+def verify_previous_management_zip(root, args, release, build):
+    revision = release.get('revision', '')
+    if (not re.fullmatch('[0-9]{3}', revision) or not '000' < revision < args.revision
+            or release.get('actual_zip_cases') != 21):
+        raise ValueError('Expected a previously verified lower revision of the same Server version')
+    archive = contained(root / 'dist', Path(release['package']))
+    expected = root / 'dist' / f'GuardDesk-Management-{args.version}-internal-{revision}.zip'
+    if archive != expected or digest(archive) != release['package_sha256']:
+        raise ValueError('Previously delivered Server ZIP differs from its receipt')
+    with zipfile.ZipFile(archive) as package:
+        files = [item for item in package.infolist() if item.filename.startswith('GuardDesk/') and not item.is_dir()]
+        if len(files) != len(build['files']) or {item.filename[10:] for item in files} != set(build['files']):
+            raise ValueError('Previously delivered Server ZIP product inventory differs')
+        for item in files:
+            with package.open(item) as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != build['files'][item.filename[10:]]['sha256']:
+                    raise ValueError('Previously delivered Server ZIP has different component bytes')
+
+
 def validate_component_receipt(root, args):
     component_path = contained(root / 'runtime', args.components_receipt)
     component = passing(component_path)
     baseline = json.loads((root / 'CURRENT-BASELINE.json').read_text(encoding='utf-8'))
-    if (component.get('workflow') != 'management-build-v1' or component.get('build_scope') != 'components_only'
+    if (component.get('workflow') != 'management-build-v1'
             or component.get('version') != args.version
             or component.get('source_stable') is not True or component.get('signed') is not True
             or component.get('timestamped') is not True or component.get('publisher_sha256') != args.publisher_sha256
@@ -125,10 +144,14 @@ def validate_component_receipt(root, args):
     if digest(receipt) != component['build_receipt_sha256']:
         raise ValueError('Component build receipt hash changed')
     build = passing(receipt)
-    if (build['version'] != args.version or build['cohort'] != component['cohort']
-            or Path(component['product']) != receipt.parent / 'product/GuardDesk'):
+    product = receipt.parent / 'product/GuardDesk'
+    if build['version'] != args.version or build['cohort'] != component['cohort']:
         raise ValueError('Component version, location or cohort differs from its build receipt')
-    verify_component_outputs(root, Path(component['product']), build, component['canonical_source_hashes'],
+    if 'build_scope' not in component and component.get('package'):
+        verify_previous_management_zip(root, args, component, build)
+    elif component.get('build_scope') != 'components_only' or Path(component['product']) != product:
+        raise ValueError('Unsupported source receipt or component product location')
+    verify_component_outputs(root, product, build, component['canonical_source_hashes'],
                              digest(root / 'CURRENT-BASELINE.json'))
     return component, receipt, build
 
@@ -277,7 +300,7 @@ def main():
     scope.add_argument('--endpoint-msi',type=Path,help='Include an independently approved Agent MSI for manual console download')
     scope.add_argument('--endpoint-msi-pool',type=Path,help='Include a directory of independently signed MSI download build outputs')
     scope.add_argument('--components-only',action='store_true',help='Build the same-version Agent input for MSI authoring; no Server package')
-    parser.add_argument('--components-receipt',type=Path,help='Finalize a Server ZIP using an exact passing --components-only receipt')
+    parser.add_argument('--components-receipt',type=Path,help='Use an exact passing signed component build or a verified earlier Server ZIP revision of this version')
     parser.add_argument('--reuse-native-from',type=Path,help='Explicit approved 105 cache root; unchanged source only')
     parser.add_argument('--webrtc-source',type=Path,help='Explicit existing pinned WebRTC source for a real rebuild')
     parser.add_argument('--check',action='store_true',help='Read-only prerequisite check, no build/staging/download')

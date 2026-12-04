@@ -228,6 +228,126 @@ class EventUploadTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE device_id='device-a'").fetchone()[0],3)
             self.assertTrue(store.verify()['valid'])
 
+    def test_delayed_verified_reads_share_one_wire_event_across_flush_and_restart(self):
+        from guarddesk.document_queue import CandidateQueue
+        from guarddesk.file_access import AccessBursts
+        details = dict(source='windows_etw_file_io', process_id=47, process_created=45,
+                       process_session_id=1, process=r'C:\Office\WINWORD.EXE',
+                       process_identity_status='creation_time_checked', path=r'\\domain\share\report.docx',
+                       evidence='completed_native_read', interaction='unconfirmed', native_open_id=12)
+        def admit(rows):
+            queue = CandidateQueue(self.agent)
+            burst = AccessBursts(queue.add,clock=lambda:0.)
+            for stamp, changes in rows:
+                burst.add({**details, **changes}, stamp)
+            burst.tick(force=True)
+            queue.flush()
+        admit([(100.8,{}),(100.2,{'native_open_id':13})])
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush()['sent'],1)
+        first = self.batches[0][0]
+        self.assertEqual((first['occurred'],first['details']['access_observations'],first['details']['last_access_observed']),
+                         (100.2,2,100.8))
+        self.agent = Agent(self.config)
+        admit([(100.4,{'native_open_id':0,'thread_id':99,'read_bytes':900})])
+        with self.agent.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox').fetchone()[0],0)
+        admit([(100.4,{'interaction':'recent_input_foreground'}),(100.4,{'process_session_id':2}),
+               (100.4,{'evidence':'completed_native_open'}),(101.1,{})])
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush()['sent'],4)
+
+    def test_legacy_shortcut_backlog_drops_only_ordinary_verified_shell_access(self):
+        from os import environ
+        base=dict(source='windows_etw_file_io',process=environ['SystemRoot']+r'\explorer.exe',
+                  path=r'C:\OneDrive\Desktop\Gemini.LNK',process_identity_status='creation_time_checked',
+                  evidence='completed_native_read',process_id=47,native_open_id=3)
+        for eid,kind,severity,fields in (
+                ('shortcut','file.opened','info',{}),('warning','file.opened','warning',{}),
+                ('delete','file.deleted','info',{}),('target','file.opened','info',{'path':r'\\nas\share\report.pdf'}),
+                ('security','file.opened','info',{'source':'windows_security'})):
+            self.agent.queue(kind,{**base,**fields},severity,event_id=eid)
+        with patch.object(self.agent,'call',self.accept):
+            self.agent.flush()
+        self.assertEqual({e['event_id'] for batch in self.batches for e in batch},{'warning','delete','target','security'})
+
+    def test_cross_second_access_replays_and_partially_overlapping_bursts(self):
+        from guarddesk.document_queue import CandidateQueue
+        from guarddesk.file_access import AccessBursts
+        details = dict(source='windows_etw_file_io', path=r'\\nas\share\document.pdf',
+                       process_id=50, process_created=20, process_session_id=1, process='reader.exe',
+                       process_identity_status='creation_time_checked', interaction='unconfirmed',
+                       evidence='completed_native_read', native_open_id=5)
+        def collect(*times):
+            queue = CandidateQueue(self.agent)
+            burst = AccessBursts(queue.add, retain_seconds=True)
+            for number, stamp in enumerate(times):
+                burst.add(dict(details, native_open_id=number + 1), stamp)
+            burst.tick(force=True)
+            queue.flush()
+        collect(60.85, 61.05, 61.12)
+        collect(61.18)
+        with patch.object(self.agent, 'call', self.accept):
+            self.assertEqual(self.agent.flush()['sent'], 1)
+        self.agent = Agent(self.config)
+        collect(60.91)
+        collect(61.99, 62.12, 62.24)
+        with patch.object(self.agent, 'call', self.accept):
+            self.assertEqual(self.agent.flush()['sent'], 1)
+        observed = [(e['occurred'], e['details'].get('access_observations')) for batch in self.batches for e in batch]
+        self.assertEqual(observed, [(60.85, 3), (62.12, 2)])
+
+    def test_upgrade_consults_later_ack_before_sending_earlier_copy(self):
+        base = dict(source='windows_etw_file_io', path='quote.pdf', process='reader.exe', process_id=11,
+                    process_created=22, process_session_id=3, process_identity_status='creation_time_checked',
+                    interaction='not_assessed', evidence='completed_native_read', native_open_id=1)
+        for n in (1,2):
+            self.agent.queue('file.opened', dict(base, native_open_id=n), occurred=80.+n/10, event_id=str(n))
+        exact = event_upload.evidence_key('file.opened','info',80.2,dict(base,native_open_id=2))
+        with self.agent.db() as db:
+            import time
+            db.execute('INSERT INTO upload_receipts VALUES (?,?,?)',(canonical(['device-a',exact]),'2',time.time()))
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush(), {'sent':0,'pending':False})
+        self.assertFalse(self.batches)
+
+    def test_multiple_pending_receipts_send_the_reserved_wire_payload_once(self):
+        base=dict(source='windows_etw_file_io', path='report.pdf', native_open_id=1,process_id=10,
+                  evidence='completed_native_read')
+        with self.agent.db() as db:
+            for eid,n in [('alias',2),('original',1)]:
+                details=dict(base,native_open_id=n)
+                self.agent.queue('file.opened',details,occurred=42,event_id=eid,db=db)
+                key=canonical(['device-a',event_upload.evidence_key('file.opened','info',42,details)])
+                db.execute('INSERT INTO upload_receipts VALUES (?,?,NULL)',(key,'original'))
+            db.execute("UPDATE outbox SET created=0 WHERE event_id='alias'")
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush(),{'sent':1,'pending':False})
+        self.assertEqual([e['details']['native_open_id'] for e in self.batches[0]],[1])
+
+    def test_legacy_same_second_batch_reuses_reserved_wire_id_on_retry(self):
+        base=dict(source='windows_etw_file_io',process_identity_status='creation_time_checked',
+                  process_id=17,process_created=21,process_session_id=1,process=r'C:\PDF\editor.exe',
+                  path=r'\\nas\share\quote.pdf',evidence='completed_native_read',interaction='not_assessed',native_open_id=1)
+        self.agent.queue('file.opened',base,occurred=40.2,event_id='first')
+        self.agent.queue('file.opened',{**base,'native_open_id':2},occurred=40.5,event_id='second')
+        exact=event_upload.evidence_key('file.opened','info',40.2,base)
+        with self.agent.db() as db:
+            db.execute('INSERT INTO upload_receipts VALUES (?,?,NULL)',(canonical(['device-a',exact]),'old-wire'))
+        def lose_ack(path,body):
+            self.accept(path,body)
+            raise ConnectionError('ACK lost')
+        with patch.object(self.agent,'call',lose_ack), self.assertRaises(ConnectionError):
+            self.agent.flush()
+        self.agent=Agent(self.config)
+        with patch.object(self.agent,'call',self.accept):
+            self.agent.flush()
+            self.agent.queue('file.opened',{**base,'native_open_id':0},occurred=40.6,event_id='late')
+            self.assertEqual(self.agent.flush()['sent'],0)
+        self.assertEqual([[e['event_id'] for e in batch] for batch in self.batches],[['old-wire'],['old-wire']])
+        with self.agent.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM upload_receipts WHERE acknowledged IS NULL').fetchone()[0],0)
+
     def test_security_warning_replay_keeps_record_time_and_distinct_records(self):
         from guarddesk.windows_events import SecurityCollector
         from guarddesk.policy import DEFAULT_POLICY
@@ -240,6 +360,53 @@ class EventUploadTest(unittest.TestCase):
             self.assertEqual(self.agent.flush()['sent'],3)
         self.assertEqual({e['occurred'] for e in self.batches[0]},{30.5})
         self.assertEqual({e['details']['record_id'] for e in self.batches[0]},{1,2,3})
+
+    def test_security_records_on_two_devices_do_not_block_each_others_batches(self):
+        from guarddesk.policy import DEFAULT_POLICY
+        from guarddesk.windows_events import SecurityCollector
+        from guarddesk.store import Store
+        center = Store(self.config.parent/'windows-center.sqlite3')
+        for device in ('device-a','device-b'):
+            config = self.config.with_name(device+'.json')
+            private_write(config, {'watch': str(config.parent), 'device_id': device})
+            agent = Agent(config)
+            collector = SecurityCollector(agent,object())
+            row = dict(event_id=4688, record_id=99, occurred=224.25, data={'NewProcessName':r'C:\Apps\reader.exe'})
+            with agent.db() as db:
+                for _ in range(2):
+                    collector.ingest(db,row,{**DEFAULT_POLICY,'application_audit':True})
+            def post(path,body):
+                with center.connect() as db:
+                    for e in body['events']:
+                        Store.event(db,device,e['kind'],e['severity'],e['details'],e['event_id'],e['occurred'])
+                return self.accept(path,body)
+            with patch.object(agent,'call',post):
+                self.assertEqual(agent.flush(), {'sent':1,'pending':False})
+        with center.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='application.started'").fetchone()[0],2)
+
+    def test_security_shortcuts_filtered_at_source_and_before_backlog_send(self):
+        from os import environ
+        from guarddesk.policy import DEFAULT_POLICY
+        from guarddesk.windows_events import SecurityCollector
+        from test_endpoint_controls import event
+        collector = SecurityCollector(self.agent,object())
+        shell = environ['SystemRoot']+r'\explorer.exe'
+        with self.agent.db() as db:
+            for rid, code, mask, image, ext in [(1,4656,'0x120089',shell,'lnk'),(2,4663,'0x1',shell,'LNK'),
+                    (3,4663,'0x10001',shell,'lnk'),(4,4663,'0x1',r'C:\Other\explorer.exe','lnk'),
+                    (5,4663,'0x1',shell,'pdf')]:
+                row = event(rid,code,r'C:\Users\reader\Desktop\report.'+ext,mask)
+                row['data']['ProcessName'] = image
+                collector.ingest(db,row,DEFAULT_POLICY)
+        self.assertEqual(self.agent.queue_status()['pending'],4)
+        old = dict(source='windows_security',process=shell,path=r'C:\Docs\doc.LNK',access_mask='0x1',
+                   record_id=6,windows_event_id=4663)
+        self.agent.queue('file.opened',old,occurred=100,event_id='old')
+        self.agent.queue('file.opened',old,'warning',occurred=100,event_id='warning')
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush()['sent'],5)
+        self.assertNotIn('old',{e['event_id'] for b in self.batches for e in b})
 
     def test_replayed_native_reads_writes_and_copies_stay_distinct_by_object(self):
         from guarddesk.document_io import CopyCorrelator

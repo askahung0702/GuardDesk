@@ -33,12 +33,13 @@ def family(kind):return 'uploads' if kind.startswith('web.upload_') else kind.sp
 def head(db):
     """Two primary-key seeks, never MAX over the payload UNION view."""
     erased=db.execute('SELECT id,hash FROM event_deletions ORDER BY id DESC LIMIT 1').fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_deletions'").fetchone() else None
+    archived=db.execute('SELECT id,hash FROM event_archive_links ORDER BY id DESC LIMIT 1').fetchone() if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_archive_links'").fetchone() else None
     if not enabled(db):
         row=db.execute('SELECT id,hash FROM events ORDER BY id DESC LIMIT 1').fetchone()
-        return max([tuple(r) for r in (row,erased) if r],default=(0,'0'*64),key=lambda r:r[0])
+        return max([tuple(r) for r in (row,erased,archived) if r],default=(0,'0'*64),key=lambda r:r[0])
     old=db.execute('SELECT id,hash FROM events_legacy ORDER BY id DESC LIMIT 1').fetchone()
     new=db.execute('SELECT id,lower(hex(hash)) FROM event_catalog ORDER BY id DESC LIMIT 1').fetchone()
-    return max([tuple(r) for r in (old,new,erased) if r],default=(0,'0'*64),key=lambda r:r[0])
+    return max([tuple(r) for r in (old,new,erased,archived) if r],default=(0,'0'*64),key=lambda r:r[0])
 
 
 def overview_stats(db,now):
@@ -242,6 +243,8 @@ class Reader:
 
 def enable(db,control,snapshot_backup=True):
     from .endpoint_purge import active
+    from .audit_retention import active as retention_active
+    if retention_active(db):raise ValueError('NAS 封存清理中，完成後再切換儲存模式')
     if active(db):raise ValueError('端點資料清除中，完成後再切換儲存模式')
     if enabled(db):return {'enabled':True,'already_enabled':True}
     if db.in_transaction:raise ValueError('目前有資料異動，請稍後重新啟用分日儲存')
@@ -323,12 +326,15 @@ class DayWriter:
         self.handles[day]=con
         if len(self.handles)>2:self.handles.popitem(last=False)[1].close()
         return con
-    def close(self):
-        for con in self.handles.values():
+    def close_day(self,day):
+        con=self.handles.pop(day,None)
+        if con is not None:
             try:con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
             except sqlite3.Error:pass
             finally:con.close()
-        self.handles.clear()
+
+    def close(self):
+        for day in list(self.handles):self.close_day(day)
 
 
 def flush(store):

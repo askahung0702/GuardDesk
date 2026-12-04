@@ -143,11 +143,13 @@ def retire_request(db,user,body,server):
 
 
 def request(db,user,body):
+    from .audit_retention import active as retention_active
     if user['role']!='admin':raise ManagementError(403,'需要管理員權限')
     if set(body)!={'device_id','confirm_name','acknowledge_scope'} or body.get('acknowledge_scope') is not True:
         raise ManagementError(400,'請確認永久刪除範圍及保留項目')
     did=identifier(body.get('device_id'))
     if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+    if retention_active(db):raise ManagementError(409,'NAS 封存清理中，完成後再刪除端點資料')
     old=db.execute('SELECT * FROM endpoint_purges WHERE device_id=?',(did,)).fetchone()
     if old:return public(old)
     d=eligible(db,did)
@@ -200,11 +202,21 @@ def remove_indexes(db,job,rows):
             db.execute('DELETE FROM audit_search_documents WHERE id=?',(search[0],))
         sort=db.execute('SELECT '+','.join(FIELDS)+' FROM audit_sort_rows WHERE id=?',(eid,)).fetchone()
         sorted_rows+=int(sort is not None)
-        if sort:db.executemany('INSERT OR IGNORE INTO endpoint_purge_values(job_id,value_id) VALUES(?,?)',[(job['id'],v) for v in set(sort)])
+        if sort and job:db.executemany('INSERT OR IGNORE INTO endpoint_purge_values(job_id,value_id) VALUES(?,?)',[(job['id'],v) for v in set(sort)])
         db.execute('DELETE FROM audit_sort_rows WHERE id=?',(eid,))
         db.execute('DELETE FROM audit_file_index WHERE event_row=?',(eid,))
     for table,n in (('audit_search_state',searched),('audit_sort_state',sorted_rows)):
         db.execute('UPDATE '+table+' SET indexed_rows=max(0,indexed_rows-?)',(n,))
+
+
+def remove_catalog_event(db,eid):
+    """Remove a partitioned event's live metadata inside the caller's transaction."""
+    meta=db.execute('SELECT * FROM event_catalog WHERE id=?',(eid,)).fetchone()
+    db.execute('DELETE FROM event_pending WHERE id=?',(eid,))
+    db.execute('DELETE FROM event_catalog WHERE id=?',(eid,))
+    db.execute('UPDATE event_storage_daily SET rows=rows-1,payload_bytes=max(0,payload_bytes-?) WHERE day=?',(meta['payload_bytes'],meta['day']))
+    db.execute('UPDATE event_storage_sources SET rows=rows-1,payload_bytes=max(0,payload_bytes-?) WHERE day=? AND device_id=? AND kind=?',
+               (meta['payload_bytes'],meta['day'],meta['device_id'],meta['kind']))
 
 
 def event_batch(db,job):
@@ -227,15 +239,11 @@ def event_batch(db,job):
         if not event_hash_valid(row):raise ValueError('原事件雜湊不符，停止刪除並保留剩餘資料')
         db.execute('INSERT INTO event_deletions VALUES(?,?,?,?)',(eid,row['prev_hash'],row['hash'],job['id']))
         if modern:
-            meta=db.execute('SELECT * FROM event_catalog WHERE id=?',(eid,)).fetchone()
+            day=db.execute('SELECT day FROM event_catalog WHERE id=?',(eid,)).fetchone()[0]
             # Durable physical cleanup intent in the SAME control transaction.
             # A restart never loses the day/ID after removing its catalog entry.
-            db.execute('INSERT INTO endpoint_purge_days VALUES(?,?,?)',(eid,meta['day'],job['id']))
-            db.execute('DELETE FROM event_pending WHERE id=?',(eid,))
-            db.execute('DELETE FROM event_catalog WHERE id=?',(eid,))
-            db.execute('UPDATE event_storage_daily SET rows=rows-1,payload_bytes=max(0,payload_bytes-?) WHERE day=?',(meta['payload_bytes'],meta['day']))
-            db.execute('UPDATE event_storage_sources SET rows=rows-1,payload_bytes=max(0,payload_bytes-?) WHERE day=? AND device_id=? AND kind=?',
-                       (meta['payload_bytes'],meta['day'],meta['device_id'],meta['kind']))
+            db.execute('INSERT INTO endpoint_purge_days VALUES(?,?,?)',(eid,day,job['id']))
+            remove_catalog_event(db,eid)
         else:db.execute('DELETE FROM '+legacy+' WHERE id=?',(eid,))
     db.execute('UPDATE endpoint_purges SET removed=removed+? WHERE id=?',(len(rows),job['id']))
     return True

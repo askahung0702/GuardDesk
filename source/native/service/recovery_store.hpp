@@ -57,6 +57,15 @@ class Store {
             slot.plan.last_watchdog<=WatchdogAction::service_stop && slot.plan.replacement_started<=1 &&
             slot.plan.delay_ms<=delays.back()+delays.back()/20 && slot.plan.pressure_used_ms<=3600000 && slot.plan.pressure_ms<=3600000-slot.plan.pressure_used_ms && slot.plan.stalled_lanes<=3 && slot.plan.last_stalled_lanes<=3);
         record.schedule=slot.plan;
+        auto& plan=record.schedule;
+        // A normal fourth-stage retry used 30 minutes plus up to 5% jitter.
+        // Shorten it using the same start times. An exhausted hold cleared by
+        // MIS has zero attempts and retains its original reviewed wait.
+        if(record.phase==waiting && record.attempts && plan.stage==4 &&
+            plan.delay_ms>=legacy_fourth_delay_ms && plan.delay_ms<=legacy_fourth_delay_ms+legacy_fourth_delay_ms/20){
+            const auto jitter=plan.delay_ms-legacy_fourth_delay_ms;
+            plan.delay_ms=delays[3]+jitter/(legacy_fourth_delay_ms/delays[3]);
+        }
     }
     std::filesystem::path root_;
     std::array<char,24> device_{};
@@ -261,7 +270,7 @@ public:
         record.schedule={};
         if(record.hold==exhausted && !audit.marker_present){
             record.schedule.stage=4;
-            record.schedule.delay_ms=delays[3];
+            record.schedule.delay_ms=legacy_fourth_delay_ms;
         }
         record.attempts=0;record.retry_at={};record.phase=idle;record.hold=none;
         record.window_start=record.updated=now();save();

@@ -10,10 +10,32 @@ import ntpath
 import os
 import xml.etree.ElementTree as ET
 from .file_exclusions import excluded
+from .file_access import security_shortcut_access
 from .application_exclusions import excluded_application
 from .serialization import canonical, digest
 
 NS={'e':'http://schemas.microsoft.com/win/2004/08/events/event'}
+
+
+def record_ids(device, kind, details, occurred):
+    rid, code = details.get('record_id'), details.get('windows_event_id')
+    if type(rid) is not int or rid <= 0 or type(code) is not int:
+        return None
+    if details.get('source') == 'windows_security':
+        if (code,kind) in ((4688,'application.started'),(4689,'application.stopped')):
+            legacy = f'security-process-{rid}-{occurred}'
+        elif (code,kind) in ((4656,'file.open_requested'),(4663,'file.opened'),
+                             (4663,'file.delete_requested'),(4660,'file.deleted')):
+            legacy = f'security-file-{rid}-{occurred}-{kind}'
+        else:
+            return None
+    elif details.get('source') == 'windows_applocker' and (code,kind) in (
+            (8004,'application.blocked'),(8007,'application.blocked'),
+            (8003,'application.audit_would_block'),(8006,'application.audit_would_block')):
+        legacy = f'applocker-{code}-{rid}-{occurred}'
+    else:
+        return None
+    return legacy, 'win-' + digest(canonical([device,legacy]))
 
 
 def parse_event(xml):
@@ -136,7 +158,8 @@ class SecurityCollector:
             from .audit_collection import excluded_stop
             if excluded_stop(kind, 'info', details, policy):return
             if not excluded_application(kind,'info',details,policy.get('application_audit_exclusions',[])):
-                self.agent.queue(kind,details,db=db,occurred=event['occurred'],event_id='security-process-'+str(rid)+'-'+str(event['occurred']))
+                _, identity = record_ids(self.agent.config.get('device_id'),kind,details,event['occurred'])
+                self.agent.queue(kind,details,db=db,occurred=event['occurred'],event_id=identity)
             return
         if eid!=1102 and (not policy['file_audit']['enabled'] or policy.get('_custom_skip_security_files')):return
         key='|'.join(d.get(n,'') for n in ('SubjectLogonId','ProcessId','HandleId'))
@@ -182,7 +205,10 @@ class SecurityCollector:
             if mask&1 and not policy.get('_native_interactive_open_primary'):kinds.append('file.opened')
             if mask&0x10000:kinds.append('file.delete_requested')
         for kind in kinds:
-            self.agent.queue(kind,details,'info',db=db,occurred=event['occurred'],event_id='security-file-'+str(rid)+'-'+str(event['occurred'])+'-'+kind)
+            if security_shortcut_access(kind, details):
+                continue
+            _, identity = record_ids(self.agent.config.get('device_id'),kind,details,event['occurred'])
+            self.agent.queue(kind,details,'info',db=db,occurred=event['occurred'],event_id=identity)
             if kind=='file.opened':
                 db.execute("INSERT OR REPLACE INTO state VALUES ('document_last_read',?)",(str(event['occurred']),))
 
@@ -202,7 +228,9 @@ class AppLockerCollector:
                 events=source.after(cursor)
                 for event in events:
                     d=event['data'];eid=event['event_id'];kind='application.blocked' if eid in (8004,8007) else 'application.audit_would_block'
-                    self.agent.queue(kind,{'path':d.get('FilePath',''),'process':d.get('FilePath',''),'user':d.get('TargetUser',d.get('SubjectUserName','')),'process_id':d.get('TargetProcessId'),'rule_name':d.get('RuleName'),'rule_id':d.get('RuleId'),'source':'windows_applocker','windows_event_id':eid,'record_id':event['record_id']},'warning',db=db,occurred=event['occurred'],event_id='applocker-'+str(eid)+'-'+str(event['record_id'])+'-'+str(event['occurred']))
+                    details = {'path':d.get('FilePath',''),'process':d.get('FilePath',''),'user':d.get('TargetUser',d.get('SubjectUserName','')),'process_id':d.get('TargetProcessId'),'rule_name':d.get('RuleName'),'rule_id':d.get('RuleId'),'source':'windows_applocker','windows_event_id':eid,'record_id':event['record_id']}
+                    _, identity = record_ids(self.agent.config.get('device_id'),kind,details,event['occurred'])
+                    self.agent.queue(kind,details,'warning',db=db,occurred=event['occurred'],event_id=identity)
                     cursor=event['record_id'];count+=1
                 if not events:cursor=high
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',(key,str(cursor)))

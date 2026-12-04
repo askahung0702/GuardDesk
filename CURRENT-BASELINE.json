@@ -5,19 +5,19 @@
     "version": "20261130-003",
     "receipt": "provenance/agent-removal-baseline-20261130-003.json"
   },
-  "version": "0.4.139",
-  "revision": "001",
+  "version": "0.4.145",
+  "revision": "002",
   "artifact": {
-    "path": "dist/GuardDesk-Management-0.4.139-internal-001.zip",
-    "bytes": 135701376,
-    "sha256": "2926255ba5785a0b5c5ec62a4740076c972dd5acf795e02a032b2abafd00e0f6",
+    "path": "dist/GuardDesk-Management-0.4.145-internal-002.zip",
+    "bytes": 136014783,
+    "sha256": "a33c345d0274977745c1d956ba00f1fa4ffc5c8f01c8a86f9d0122e2c5b3f368",
     "distributed_in_repository": false
   },
   "public_source_is_sanitized": true,
   "public_bytes_equal_internal_release": false,
   "formal_release_qualification_asserted": false,
   "automatic_baseline_promotion": false,
-  "confirmed_on": "2026-12-01",
+  "confirmed_on": "2026-12-04",
   "confirmation": "upstream_owner_designated_delivered_internal_baseline",
-  "upstream_source_revision": 1796
+  "upstream_source_revision": 1799
 }

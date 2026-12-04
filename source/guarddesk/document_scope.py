@@ -29,8 +29,22 @@ def paths(policy,watch,drives=None):
     return [path]
 
 
-def permits(path,policy,watch,runtime=None):
+def network_document(path):
+    """Accept canonical UNC file metadata only, without resolving the share."""
+    if not path.startswith('\\\\'):return False
+    parts=path[2:].split('\\')
+    if len(parts)<3 or any(part in ('','.','..') for part in parts):return False
+    server,share=parts[:2]
+    return (not any(c in path for c in '/:*?"<>|') and not any(ord(c)<32 for c in path)
+            and '@' not in server and not server.startswith(';') and server.casefold()!='tsclient'
+            and share.casefold() not in ('ipc$','pipe','mailslot','davwwwroot'))
+
+
+def permits(path,policy,watch,runtime=None,*,network_reads=False):
+    if path.startswith('\\\\') and not (network_reads and policy['scope']=='all_local' and network_document(path)):
+        return False
     if not policy['enabled'] or excluded(path,policy['exclude_paths'],runtime):return False
+    if path.startswith('\\\\'):return True
     drive,tail=ntpath.splitdrive(path)
     if len(drive)!=2 or drive[1]!=':' or not tail.startswith('\\'):return False
     if policy['scope']=='all_local':return True
