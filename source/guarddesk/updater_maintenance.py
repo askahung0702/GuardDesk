@@ -35,8 +35,15 @@ def route(store,db,device,path,body):
     if packages.version(body['version'])<(0,4,17):raise ManagementError(400,'此版本尚未支援更新器接手維護')
     if active(db,did):return {'authorization':None,'waiting_for':'updater_refresh'}
     row=db.execute("SELECT j.*,r.version FROM update_jobs j JOIN update_releases r ON r.id=j.release_id WHERE j.id=? AND j.device_id=?",(body['job_id'],did)).fetchone()
+    if row and row['version']==body['version']:
+        from .updates import cancellation
+        if cancellation(db,row['id']):
+            return {'authorization':None,'waiting_for':'cancellation'}
     if not row or row['status'] not in ('pending','completed') or row['expires']<=now or row['not_before']>now or row['version']!=body['version']:raise ManagementError(409,'原更新工作不再允許維護')
     if row['status']!='completed':return {'authorization':None,'waiting_for':'main_component'}
+    from . import update_health
+    if update_health.dispatch_hold(db,did,now,body['version']):
+        return {'authorization':None,'waiting_for':'needs_check'}
     native=db.execute("SELECT state,version FROM update_status WHERE job_id=? AND role='native'",(row['id'],)).fetchone()
     if not native or native['state']!='healthy' or native['version']!=body['version']:raise ManagementError(409,'先完成原生元件健康確認')
     from .updates import switching

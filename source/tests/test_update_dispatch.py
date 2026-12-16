@@ -62,6 +62,58 @@ class DispatchTest(unittest.TestCase):
     def confirm(self,db,preview,ready_only=False):
         return updates.create_jobs(db,self.user,{'confirm':'deploy','preview_id':preview['preview_id'],'ready_only':ready_only})
 
+    def test_partial_waits_for_real_main_heartbeat_and_resumes_same_job(self):
+        with self.store.connect() as db:
+            rid=self.release(db)
+            did=self.device(db,1)
+            self.poll(db,did)
+            db.execute('UPDATE devices SET last_contact=? WHERE id=?',(time.time(),did))
+            jid=updates.create_jobs(db,self.user,{'confirm':'deploy','release_id':rid,'device_ids':[did]})['job_ids'][0]
+            self.report(db,did,jid,'applying')
+            self.report(db,did,jid,'healthy',self.version)
+            main={'role':'main','version':self.version,'machine_scope':True}
+            def poll_main():return updates.agent_route(self.store,db,{'id':did},'/poll',main)
+            for details,hint in [({'sessions':0,'helpers':0},'登入'),
+                    ({'sessions':1,'helpers':0,'handoff':{'status':'waiting'}},'交易'),
+                    ({'sessions':1,'helpers':1},'一般心跳')]:
+                ext={'machine_agent':dict(details,scope='machine')}
+                db.execute('INSERT OR REPLACE INTO extended_status VALUES (?,?,?)',(did,json.dumps(ext),time.time()))
+                self.assertEqual(poll_main().get('waiting_for'),'main_heartbeat')
+                row=updates.catalog(db)['jobs'][0]
+                self.assertIn(hint,row['update_health']['connection_hint'])
+                self.assertEqual(row['delivery']['code'],'machine_agent_handoff')
+                self.assertEqual(row['components']['main']['state'],'queued')
+            db.execute('UPDATE devices SET last_seen=? WHERE id=?',(time.time(),did))
+            self.assertEqual(poll_main().get('waiting_for'),'main_heartbeat')
+            db.execute('UPDATE devices SET inventory=? WHERE id=?',(json.dumps({'agent_version':self.version}),did))
+            self.assertEqual(poll_main()['job']['payload']['id'],jid)
+            self.report(db,did,jid,'healthy',self.version,'main')
+            row=updates.catalog(db)['jobs'][0]
+            self.assertEqual((row['status'],row['update_health']['connection_hint']),('completed',''))
+
+    def test_interrupted_download_requires_matching_cancel_or_expiry_before_switch(self):
+        with self.store.connect() as db:
+            rid=self.release(db)
+            did=self.device(db,1,online=True)
+            other=self.device(db,2)
+            self.poll(db,did)
+            jid=updates.create_jobs(db,self.user,{'confirm':'deploy','release_id':rid,'device_ids':[did]})['job_ids'][0]
+            query=dict(role='native',version='0.4.116',broker_version='0.4.117',interrupted_download=jid)
+            def check(device):return updates.agent_route(self.store,db,{'id':device},'/poll',query)
+            self.assertEqual(check(did)['job']['payload']['id'],jid)
+            self.assertIsNone(updates.closed_download(db,did,jid,time.time()))
+            self.assertEqual(updates.closed_download(db,did,jid,time.time()+100*86400)['reason'],'expired')
+            updates.cancel(db,self.user,{'job_id':jid})
+            self.assertNotIn('closed_download',check(other))
+            self.assertEqual(check(did),{'job':None,'closed_download':dict(job_id=jid,device_id=did,release_id=rid,reason='cancelled')})
+            self.assertTrue(self.report(db,did,jid,'failed')['terminal'])
+            self.assertEqual(updates.operator_job(db,jid)['status'],'cancelled')
+            jid=updates.create_jobs(db,self.user,{'confirm':'deploy','release_id':rid,'device_ids':[did]})['job_ids'][0]
+            self.report(db,did,jid,'applying')
+            updates.cancel(db,self.user,{'job_id':jid,'defer_if_switching':True})
+            self.assertIsNone(updates.closed_download(db,did,jid,time.time()+100*86400))
+            self.assertIn('切換',update_dispatch.conflicts(db,did,time.time()+100*86400))
+
     def test_component_reports_update_progress_without_appending_audit_events(self):
         with self.store.connect() as db:
             rid=self.release(db)
@@ -209,6 +261,158 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(states,{retired_job:'reserved',live_job:'cancelled'})
             events=list(db.execute("SELECT device_id FROM events WHERE kind='update.cancelled'"))
             self.assertEqual([event['device_id'] for event in events],[replacement])
+
+    def test_cancel_existing_restarting_job_reopens_store_and_accepts_late_rollback(self):
+        # Same last state as the interrupted native switch. Simulate adding the
+        # new table to an existing database without replacing jobs or components.
+        with self.store.connect() as db:
+            rid=self.release(db,'0.4.146')
+            did=self.device(db,1)
+            jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+            db.execute("UPDATE update_status SET state='restarting',version='0.4.146',received=? WHERE job_id=? AND role='native'",(self.now-86400,jid))
+            updates.agent_route(self.store,db,{'id':did},'/diagnostic',
+                                {'role':'native','version':'0.4.145','code':'recovery_failed'})
+            db.execute('DROP TABLE update_cancel_requests')
+        self.store=Store(self.store.path)
+        body={'job_id':jid,'defer_if_switching':True}
+        with self.store.connect() as db:
+            self.assertEqual(updates.catalog(db)['jobs'][0]['delivery']['code'],'recovery_failed')
+            with self.assertRaises(ManagementError) as denied:updates.cancel(db,self.user,{'job_id':jid})
+            self.assertEqual(denied.exception.status,409)
+            self.assertTrue(updates.cancel(db,self.user,body)['deferred'])
+            j=updates.catalog(db,params={'state':['cancelling']})['jobs'][0]
+            self.assertEqual(j['status'],'pending')
+            self.assertIn('復原未完成',j['delivery']['message'])
+            self.assertEqual(j['components']['native']['state'],'restarting')
+            self.assertFalse(j['can_cancel_waiting'])
+            self.assertEqual(updates.cancel(db,{'username':'another-admin'},body)['job_ids'],[])
+            self.assertEqual(updates.cancellation(db,jid)['actor'],self.user['username'])
+            with self.assertRaises(ManagementError):updates.notify(db,self.user,{'job_id':jid},None)
+            self.assertIsNone(self.poll(db,did)['job'])
+            with self.assertRaises(ManagementError):updates.begin_download(db,{'id':did},jid,'native',None)
+            db.execute("UPDATE update_jobs SET expires=? WHERE id=?",(self.now-1,jid))
+        self.store=Store(self.store.path)
+        with self.store.connect() as db:
+            renewed=updates.catalog(db,params={'state':['cancelling']})['jobs'][0]
+            self.assertEqual(renewed['cancel_requested'],j['cancel_requested'])
+            self.assertTrue(update_dispatch.conflicts(db,did,time.time()))
+            self.assertTrue(updates.switching(db,did))
+            self.assertFalse(updates.catalog(db,params={'state':['expired']})['jobs'])
+            self.assertTrue(self.report(db,did,jid,'rolled_back','0.4.145')['ok'])
+            self.assertTrue(self.report(db,did,jid,'rolled_back','0.4.145')['terminal'])
+            self.assertFalse(update_dispatch.conflicts(db,did,time.time()))
+            self.assertFalse(updates.catalog(db,params={'state':['cancelling']})['jobs'])
+            finished=updates.catalog(db,params={'state':['failed']})['jobs'][0]
+            self.assertEqual(finished['components']['native']['state'],'rolled_back')
+            self.assertIn('後續派送已停止',finished['delivery']['message'])
+            self.assertFalse(finished['verified'])
+            self.assertEqual(dict(db.execute("SELECT kind,count(*) FROM events WHERE kind LIKE 'update.cancel%' GROUP BY kind")),
+                             {'update.cancel_requested':1,'update.cancel_resolved':1})
+
+    def test_deferred_cancel_serializes_with_poll_and_suppresses_other_role(self):
+        from guarddesk import updater_maintenance
+        with self.store.connect() as db:
+            rid=self.release(db);did=self.device(db,1,online=True);self.poll(db,did)
+            jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+            self.poll(db,did)
+            self.report(db,did,jid,'applying')
+            self.assertTrue(updates.cancel(db,self.user,{'job_id':jid,'defer_if_switching':True})['deferred'])
+            # Lost authorization reply can replay only the original role.
+            self.report(db,did,jid,'waiting')
+            self.assertEqual(self.poll(db,did)['job']['payload']['id'],jid)
+            self.report(db,did,jid,'applying')
+            self.report(db,did,jid,'restarting',self.version)
+            self.report(db,did,jid,'queued')
+            self.assertEqual(updates.component(db,jid,'native')['state'],'restarting')
+            for state in ('failed','healthy','applying','restarting'):
+                with self.assertRaises(ManagementError):self.report(db,did,jid,state,self.version,'main')
+            with self.assertRaises(ManagementError):self.report(db,did,jid,'healthy','0.4.116')
+            with self.assertRaises(ManagementError):self.report(db,self.device(db,2),jid,'healthy',self.version)
+            self.assertTrue(updates.switching(db,did))
+            main={'role':'main','version':self.version,'machine_scope':True}
+            self.assertIsNone(updates.agent_route(self.store,db,{'id':did},'/poll',main)['job'])
+            with patch.object(Store,'event',side_effect=ValueError('audit unavailable')):
+                db.execute('SAVEPOINT check_abort')
+                with self.assertRaises(ValueError):self.report(db,did,jid,'healthy',self.version)
+                db.execute('ROLLBACK TO check_abort')
+                db.execute('RELEASE check_abort')
+            self.assertEqual(updates.component(db,jid,'native')['state'],'restarting')
+            self.report(db,did,jid,'healthy',self.version)
+            self.assertIsNone(updates.agent_route(self.store,db,{'id':did},'/poll',main)['job'])
+            self.assertEqual(updates.operator_job(db,jid)['status'],'cancelled')
+            self.assertEqual(updates.component(db,jid,'native')['state'],'healthy')
+            self.assertEqual(updates.component(db,jid,'main')['received'],0)
+            self.assertTrue(self.report(db,did,jid,'healthy',self.version)['terminal'])
+            self.assertFalse(updates.cancel(db,self.user,{'job_id':jid,'defer_if_switching':True})['job_ids'])
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='update.cancelled'").fetchone()[0],1)
+            reply=updater_maintenance.route(self.store,db,{'id':did},'/prepare',{'version':self.version,'job_id':jid})
+            self.assertIsNone(reply['authorization'])
+            # Only the original job was cancelled. A later authorized job can proceed.
+            next_job=updates.create_jobs(db,self.user,{'confirm':'deploy','release_id':rid,'device_ids':[did]})['job_ids'][0]
+            self.assertEqual(self.poll(db,did)['job']['payload']['id'],next_job)
+
+    def test_cancel_main_switch_after_expiry_and_protect_maintenance(self):
+        from guarddesk import updater_maintenance
+        with self.store.connect() as db:
+            rid=self.release(db)
+            for n,result in enumerate(('healthy','failed'),1):
+                did=self.device(db,n,online=True);self.poll(db,did)
+                jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+                self.report(db,did,jid,'healthy',self.version)
+                self.report(db,did,jid,'applying','0.4.116','main')
+                self.report(db,did,jid,'restarting',self.version,'main')
+                db.execute('UPDATE update_jobs SET expires=? WHERE id=?',(self.now-1,jid))
+                self.assertTrue(updates.cancel(db,self.user,{'job_id':jid,'defer_if_switching':True})['deferred'])
+                self.assertTrue(updates.switching(db,did))
+                self.report(db,did,jid,result,self.version,'main')
+                self.assertEqual(updates.operator_job(db,jid)['status'],'cancelled' if result=='healthy' else 'failed')
+                self.assertEqual(updates.component(db,jid,'main')['state'],result)
+                self.assertFalse(updates.switching(db,did))
+                reply=updater_maintenance.route(self.store,db,{'id':did},'/prepare',{'version':self.version,'job_id':jid})
+                self.assertIsNone(reply['authorization'])
+            self.assertFalse(db.execute('SELECT 1 FROM updater_refresh').fetchone())
+
+    def test_cancel_action_rechecks_current_state_and_requires_admin(self):
+        signals=[]
+        with self.store.connect() as db:
+            rid=self.release(db);did=self.device(db,1,online=True);self.poll(db,did)
+            jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+            self.report(db,did,jid,'applying')
+        handler=Handler.__new__(Handler)
+        handler.connection=SimpleNamespace(settimeout=lambda timeout:None)
+        handler.check_host=lambda:None
+        handler.server=SimpleNamespace(store=self.store,surface='console',endpoint_source=None,
+                                       update_signals=SimpleNamespace(notify=signals.extend))
+        def post(role,**values):
+            response=[]
+            handler.session=lambda db,**kwargs:{**self.user,'role':role}
+            handler.path='/api/updates/cancel'
+            handler.body=lambda:{'job_id':jid,**values}
+            handler.send=lambda status,result,*args:response.append((status,result))
+            handler.handle_request('POST')
+            return response[0]
+        self.assertEqual(post('auditor',defer_if_switching=True)[0],403)
+        self.assertEqual(post('admin',defer_if_switching=1)[0],400)
+        self.assertEqual(post('admin',defer_if_switching=True,force=True)[0],400)
+        self.assertEqual(post('admin')[0],409)
+        self.assertTrue(post('admin',defer_if_switching=True)[1]['deferred'])
+        self.assertFalse(signals)
+        with self.store.connect() as db:
+            self.report(db,did,jid,'healthy',self.version)
+            jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+        self.assertEqual(post('admin',defer_if_switching=True)[0],200)
+        self.assertEqual(signals,[did])
+        with self.store.connect() as db:
+            self.assertEqual(updates.operator_job(db,jid)['status'],'cancelled')
+            self.assertIsNone(updates.cancellation(db,jid))
+            jid=updates.record_job(db,did,rid,self.user,self.now,self.now,False,False)
+            self.report(db,did,jid,'healthy',self.version)
+            self.report(db,did,jid,'healthy',self.version,'main')
+        self.assertEqual(post('admin',defer_if_switching=True)[0],409)
+        with self.store.connect() as db:
+            self.assertEqual(updates.operator_job(db,jid)['status'],'completed')
+            db.execute("INSERT INTO updater_refresh VALUES (?,?,?,?,?,?,'active')",(did,'a'*32,jid,self.version,self.now,self.now+60))
+        self.assertEqual(post('admin',defer_if_switching=True)[0],409)
 
     def test_switch_result_received_after_expiry_does_not_restart_or_reopen_job(self):
         from guarddesk import custom_settings,remote,software,removal

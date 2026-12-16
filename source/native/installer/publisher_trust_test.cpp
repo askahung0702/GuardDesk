@@ -24,12 +24,7 @@ int wmain(int argc, wchar_t** argv) {
 
     const HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
     if (!store) return 4;
-    auto present = [&] {
-        const auto found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert.get(), nullptr);
-        if (!found) return false;
-        CertFreeCertificateContext(found);
-        return true;
-    };
+    auto present = [&] { return publisher_trust::contains_exact(store, cert.get()); };
     struct FailedVerification {};
     auto require_rejection = [&] {
         try {
@@ -41,6 +36,7 @@ int wmain(int argc, wchar_t** argv) {
     };
     int result = 0;
     try {
+        if (present()) throw std::runtime_error("unexpected initial trust");
         require_rejection();
         if (present()) throw std::runtime_error("failed add must be undone");
         publisher_trust::add_missing(store, cert.get(), [&] {
@@ -48,7 +44,9 @@ int wmain(int argc, wchar_t** argv) {
         });
         require_rejection();
         if (!present()) throw std::runtime_error("pre-existing company trust must survive failure");
-        publisher_trust::add_missing(store, cert.get(), [] {});
+        bool rechecked = false;
+        publisher_trust::add_missing(store, cert.get(), [&] { rechecked = true; });
+        if (!rechecked || !present()) throw std::runtime_error("existing trust must be checked again");
         auto first = CertEnumCertificatesInStore(store, nullptr);
         if (!first || CertEnumCertificatesInStore(store, first)) throw std::runtime_error("duplicate certificate");
         std::puts("Publisher trust memory store: pinned self-signed certificate, failed-add rollback, preserved pre-existing trust and idempotence passed.");

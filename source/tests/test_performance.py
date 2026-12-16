@@ -20,6 +20,38 @@ from guarddesk.windows_controls import WindowsControls
 
 @unittest.skipUnless(os.name == 'nt', 'Windows ABI')
 class WindowsAbiLifetimeTest(unittest.TestCase):
+    def test_repeated_health_input_and_audit_calls_keep_stable_abi_types(self):
+        import ctypes
+        from unittest.mock import Mock
+        from guarddesk import installation_health, native_browser_identity, process_audit, remote_windows
+
+        # No real input, trust store access, policy query or privilege change.
+        api = Mock()
+        api.CertOpenStore.return_value = 1
+        api.CertFindCertificateInStore.return_value = 0
+        api.WinVerifyTrust.return_value = 1
+        api.SendInput.return_value = 1
+        api.OpenProcessToken.return_value = False
+        controller = remote_windows.Input(guard=lambda: True)
+        seen = []
+        with patch.object(ctypes, 'WinDLL', return_value=api), patch.object(ctypes, 'get_last_error', return_value=5):
+            for _ in range(6):
+                self.assertEqual(installation_health.machine_root('12'*32), 'unknown')
+                with self.assertRaises(native_browser_identity.IdentityError):
+                    native_browser_identity.signed_publisher('fixture')
+                controller.send({'type':'move', 'x':0.1, 'y':0.2})
+                with self.assertRaises(OSError):
+                    process_audit.read_flags(None)
+                seen.append((api.CertFindCertificateInStore.argtypes[4], *api.WinVerifyTrust.argtypes[1:],
+                             api.WTHelperGetProvCertFromChain.restype, api.SendInput.argtypes[1],
+                             api.LookupPrivilegeValueW.argtypes[-1], api.AdjustTokenPrivileges.argtypes[2],
+                             api.AuditQuerySystemPolicy.argtypes[0], api.AuditQuerySystemPolicy.argtypes[2]))
+        self.assertEqual(len(set(seen)), 1)
+        self.assertEqual(api.CertCloseStore.call_count, 6)
+        self.assertEqual(api.SendInput.call_count, 6)
+        self.assertEqual(ctypes.sizeof(seen[0][4]._type_), 40 if ctypes.sizeof(ctypes.c_void_p)==8 else 28)
+        api.AuditQuerySystemPolicy.assert_not_called()
+
     def test_periodic_native_calls_reuse_pointer_target_types(self):
         import ctypes
         from ctypes import wintypes as w

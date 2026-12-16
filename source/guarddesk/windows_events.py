@@ -129,8 +129,9 @@ class SecurityCollector:
                 cursor=event['record_id']
             # If no matching events exist advance across other Security event families.
             if not rows: cursor=high
-            db.execute("INSERT OR REPLACE INTO state VALUES ('security_cursor',?)",(str(cursor),))
-            db.execute('DELETE FROM audit_handles WHERE record_id<?',(max(0,cursor-100000),))
+            if cursor != int(saved[0]):
+                db.execute("INSERT OR REPLACE INTO state VALUES ('security_cursor',?)",(str(cursor),))
+                db.execute('DELETE FROM audit_handles WHERE record_id<?',(max(0,cursor-100000),))
         return {'cursor':cursor,'read':len(rows)}
 
     def record_warning(self,db,event,kind,severity,details):
@@ -218,7 +219,9 @@ class AppLockerCollector:
     def poll(self):
         count=0
         for suffix,ids in [('EXE and DLL',(8003,8004)),('MSI and Script',(8006,8007))]:
-            source=self.sources.setdefault(suffix,EventLog('Microsoft-Windows-AppLocker/'+suffix,ids))
+            if suffix not in self.sources:
+                self.sources[suffix] = EventLog('Microsoft-Windows-AppLocker/'+suffix,ids)
+            source = self.sources[suffix]
             low,high=source.bounds();key='applocker_cursor_'+suffix
             with self.agent.db() as db:
                 saved=db.execute('SELECT value FROM state WHERE key=?',(key,)).fetchone()
@@ -233,5 +236,6 @@ class AppLockerCollector:
                     self.agent.queue(kind,details,'warning',db=db,occurred=event['occurred'],event_id=identity)
                     cursor=event['record_id'];count+=1
                 if not events:cursor=high
-                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',(key,str(cursor)))
+                if not saved or cursor != int(saved[0]):
+                    db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',(key,str(cursor)))
         return {'status':'collecting','read':count}

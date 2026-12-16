@@ -160,6 +160,18 @@ class NativeAdapter:
         protected_tree(path);validate_layout(path)
         # The installed copy must also be eligible for rollback before stopping it.
         verify_update_programs(self.native)
+        self.check_installation_trust()
+        self.check_usb_records()
+    def check_installation_trust(self):
+        from .installation_health import require_installed
+        try:require_installed(self.agent,self.native)
+        except PermissionError as exc:raise RetryUpdate(str(exc)) from exc
+    def check_usb_records(self):
+        from . import usb_records
+        try:usb_records.inspect(self.agent.config_path.parent/'windows')
+        except OSError as exc:
+            # Do not start a switch if both workers would inherit broken policy data.
+            raise RetryUpdate(str(exc)) from exc
     def budget(self,incoming):
         from .update_client import storage_budget
         storage_budget([self.program,self.agent.config_path.parent/'updates'],incoming)
@@ -205,7 +217,10 @@ class NativeAdapter:
         while True:
             try:
                 report=json.loads((self.agent.config_path.parent/'native-health.json').read_text(encoding='utf-8'))
-                if report['version']==version and report['time']>=started and time.time()-report['time']<90:
+                if (isinstance(report,dict) and report.get('version')==version
+                        and type(report.get('time')) in (float,int) and report['time']>=started
+                        and 0<=time.time()-report['time']<90
+                        and type(report.get('pid')) is int and 0<report['pid']<=0xffffffff):
                     from ctypes import wintypes as w
                     api=ctypes.WinDLL('kernel32');api.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];api.OpenProcess.restype=w.HANDLE;api.CloseHandle.argtypes=[w.HANDLE]
                     api.QueryFullProcessImageNameW.argtypes=[w.HANDLE,w.DWORD,w.LPWSTR,ctypes.POINTER(w.DWORD)];api.QueryFullProcessImageNameW.restype=w.BOOL
@@ -216,7 +231,7 @@ class NativeAdapter:
                             if api.QueryFullProcessImageNameW(handle,0,buffer,ctypes.byref(size)) and Path(buffer.value).resolve()==self.native/'GuardDesk.exe':
                                 self._version=version;return True
                         finally:api.CloseHandle(handle)
-            except (OSError,ValueError,KeyError):pass
+            except (OSError,ValueError,KeyError,RecursionError):pass
             if time.monotonic()>=deadline:return False
             time.sleep(.5)
     def rollback(self,state):
@@ -295,14 +310,18 @@ def run(config,stop):
                     candidate=NativeAdapter(agent)
                     transaction=Transaction(agent,'native',candidate,coordination=installation_scope);adapter=candidate
                 phase='recovery_failed'
-                transaction.recover()
+                interrupted=transaction.recover()
                 current=adapter.current()
                 save(agent.config_path.parent/'broker-health.json',{'version':__version__,'native_version':current,'pid':os.getpid(),'time':time.time(),'install_coordination':1})
                 from .updater_refresh import pending
                 if pending(agent):stop.wait(1);continue
                 phase='transport_failed'
-                reply=agent.call('/api/agent/updates/poll',{'role':'native','version':current,'broker_version':__version__,'resume_protocol':True})
-                if reply.get('job'):
+                poll={'role':'native','version':current,'broker_version':__version__,'resume_protocol':True}
+                if interrupted:poll['interrupted_download']=interrupted
+                reply=agent.call('/api/agent/updates/poll',poll)
+                if interrupted and reply.get('closed_download'):
+                    transaction.close_download(reply['closed_download'])
+                elif reply.get('job'):
                     phase='execution_failed'
                     try:transaction.apply(reply['job'])
                     except RetryUpdate as exc:
@@ -338,6 +357,8 @@ def check_installed(device_id):
         agent=SimpleNamespace(config_path=config.resolve(),config=json.loads(config.read_text(encoding='utf-8-sig')))
         if agent.config.get('device_id')!=device_id:raise ValueError('設定端點身分不符')
         adapter=NativeAdapter(agent,check_only=True)
+        adapter.check_installation_trust()
+        adapter.check_usb_records()
         return {'passed':True,'native_version':adapter.current(),'check_only':True,'note':'驗證目錄、固定公鑰、工作身分及程式版本；未執行更新或啟動／停止工作'}
     except (OSError,ValueError,KeyError) as exc:
         return {'passed':False,'check_only':True,'error_type':type(exc).__name__,'error':str(exc)[:800]}

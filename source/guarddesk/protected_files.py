@@ -16,8 +16,8 @@ def read_json(path, limit=65536):
 
 def encode(value):return json.dumps(value,ensure_ascii=False,indent=2).encode('utf-8')
 
-def assert_quiescent(root,include_install=True):
-    from .transaction_status import read_phase,JournalStateError
+def assert_quiescent(root,include_install=True,*,session_config=None):
+    from .transaction_status import read_phase,JournalStateError,session_can_resume
     names=['updates/transaction-native.json','updates/updater-refresh.json']
     if include_install:names.append('install-transaction.json')
     for filename in names:
@@ -25,6 +25,8 @@ def assert_quiescent(root,include_install=True):
         phase=read_phase(path) if filename.startswith('updates/') else (read_json(path).get('phase') if path.exists() else None)
         if phase is None and path.exists():raise JournalStateError('journal_invalid_phase')
         if phase is not None and phase not in ('healthy','rolled_back','complete','failed_before_switch'):
+            if (phase=='failed' and session_config and filename.startswith('updates/')
+                    and session_can_resume(path,session_config)):continue
             raise JournalStateError('journal_in_progress')
 
 def verify_private_parent(path, security):

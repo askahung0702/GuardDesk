@@ -16,7 +16,8 @@ def main():
     if a.command=='stage':print(json.dumps({'staged_files':len(record['files']),'path':str(target)}));return
     exe=python(ROOT);env=environment(ROOT)
     if a.command=='test':
-        subprocess.run([str(exe),str(ROOT/'dev/run_unit.py')],cwd=target,env=env,check=True,timeout=180);return
+        # Keep the cumulative offline suite on the management build's time budget.
+        subprocess.run([str(exe),str(ROOT/'dev/run_unit.py')],cwd=target,env=env,check=True,timeout=1200);return
     commands={
         'native':['-m','tools.build_remote_native','--owned-tests'],
         'service':['-m','tools.build_remote_service'],

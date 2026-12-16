@@ -206,6 +206,10 @@ class BrowserHistory:
                 ' ORDER BY v.id LIMIT ?', (*title_args, value, chrome_time(cursor['since']), BATCH)).fetchall()
         from .browser_host import sanitize_url
         from .audit_collection import detailed_visit_id, domain_visit, domain_visit_id
+        from .event_upload import confirmed_visits
+        device_id = self.agent.config.get('device_id')
+        candidates = {}
+        identities = {}
         count = 0
         with self.agent.db() as db:
             for visit_id, timestamp, url, title, transition in rows:
@@ -229,16 +233,28 @@ class BrowserHistory:
                     details = domain_visit(details)
                     if details is None:
                         continue
-                eid = domain_visit_id(self.agent.config.get('device_id'), occurred, details)
+                domain_id = domain_visit_id(device_id, occurred, details)
+                eid = domain_id
                 if eid is None:
-                    eid = detailed_visit_id(self.agent.config.get('device_id'), occurred, details)
+                    eid = detailed_visit_id(device_id, occurred, details)
                 if eid is None:
                     eid = 'history-' + hashlib.sha256((identity + cursor['generation'] + str(visit_id)).encode()).hexdigest()
+                # Preserve the first payload, just like the outbox primary key.
+                # Only hold this page. Repeated URLs are not visit identities.
+                if eid not in candidates:
+                    candidates[eid] = (details, occurred)
+                    identities[eid] = domain_id
+            confirmed = confirmed_visits(db, device_id, identities)
+            for eid, (details, occurred) in candidates.items():
+                if eid in confirmed:
+                    continue
                 before = db.total_changes
                 self.agent.queue('web.navigation', details, occurred=occurred, event_id=eid, db=db)
                 if db.total_changes > before:
                     count += 1
-            db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, canonical(cursor)))
+            encoded = canonical(cursor)
+            if not saved or saved[0] != encoded:
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, encoded))
         return {'status': 'collecting', 'last_poll': time.time(), 'queued': count, 'more': len(rows) == BATCH,
                 'database_reset': reset, 'last_visit_time': cursor.get('last_time')}
 

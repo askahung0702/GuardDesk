@@ -1,5 +1,6 @@
 """Bounded outbound HTTPS notification; carries no executable commands/jobs."""
 from collections import OrderedDict
+import http.client
 import re
 import secrets
 import threading
@@ -56,11 +57,12 @@ class Waiter:
         if time.monotonic()<self.legacy_until:stop.wait(30);return
         try:
             result=agent.call('/api/agent/updates/wait',{'role':self.role,'cursor':self.cursor},timeout=14)
+            if not isinstance(result,dict):raise ValueError('通知回應不正確')
             value=result.get('cursor')
             if not isinstance(value,str) or not re.fullmatch('[0-9a-f]{16}:[0-9]{1,16}',value):raise ValueError('通知回應不正確')
             self.cursor=value
             if result.get('retry_after'):stop.wait(5)
-        except (OSError,ConnectionError,ValueError) as exc:
+        except (OSError,http.client.HTTPException,ValueError) as exc:
             if 'HTTP 404' in str(exc):self.legacy_until=time.monotonic()+300;stop.wait(30)
             else:stop.wait(5)
 
@@ -69,4 +71,4 @@ def diagnostic(agent,role,code):
     # Fixed enums only; never upload exception text, private paths or key values.
     from . import __version__
     try:agent.call('/api/agent/updates/diagnostic',{'role':role,'version':__version__,'code':code})
-    except (OSError,ConnectionError,ValueError):pass
+    except (OSError,http.client.HTTPException,ValueError):pass

@@ -139,7 +139,7 @@ def download(agent,job,manifest,target,stop=None,rate=1024*1024):
         partial.unlink(missing_ok=True)
         raise
     except (RetryUpdate,urllib.error.URLError,TimeoutError,ConnectionResetError,ConnectionAbortedError,
-            BrokenPipeError,http.client.RemoteDisconnected) as exc:
+            BrokenPipeError,http.client.BadStatusLine,http.client.IncompleteRead) as exc:
         if isinstance(exc,urllib.error.URLError) and isinstance(exc.reason,ssl.SSLError):
             partial.unlink(missing_ok=True)
             raise
@@ -201,7 +201,7 @@ class Transaction:
         except CenterTransportError as exc:
             if exc.category not in ('temporary_network','network_unclassified','invalid_reply') and exc.http_status not in (408,423,429,502,503,504):raise
             raise RetryUpdate('等候管理中心重新確認更新狀態') from None
-        except (ConnectionError,TimeoutError,json.JSONDecodeError,UnicodeDecodeError,http.client.IncompleteRead):
+        except (ConnectionError,TimeoutError,json.JSONDecodeError,UnicodeDecodeError,http.client.HTTPException):
             raise RetryUpdate('等候管理中心重新確認更新狀態') from None
         if not isinstance(reply,dict) or reply.get('ok') is not True:
             raise RetryUpdate('等候管理中心確認更新狀態')
@@ -222,6 +222,31 @@ class Transaction:
         except (OSError,ValueError):
             if not state.get('cleanup_deferred'):state['cleanup_deferred']=True;self.write(state)
 
+    def record_pre_stop_failure(self,state,failure):
+        state['failure']=failure
+        try:
+            save(self.root/('last-update-failure-'+self.role+'.json'),
+                 {'job_id':state['job']['id'],'target':state['target'],'failure':failure,'time':time.time()})
+        except OSError:pass
+
+    def close_download(self,closed):
+        """A poll with no work is never by itself proof of cancellation."""
+        if self.role!='native' or not isinstance(closed,dict):return False
+        reason=closed.get('reason')
+        if reason not in ('cancelled','expired'):return False
+        with self.coordination():
+            state=json.loads(self.journal.read_text(encoding='utf-8'))
+            job=state['job']
+            if (state['phase']!='downloading' or 'backup' in state or 'rollback_failure' in state
+                    or job.get('transfer_role','native')!='native' or job['id']!=closed.get('job_id')
+                    or job['device_id']!=self.agent.config['device_id'] or job['device_id']!=closed.get('device_id')
+                    or job['release_id']!=closed.get('release_id') or self.adapter.current()!=state['old_version']):
+                return False
+            self.record_pre_stop_failure(state,{'stage':'download','code':reason})
+            message='更新已取消' if reason=='cancelled' else '更新已過期'
+            self.finish(state,'failed',state['old_version'],message+'，保留原版')
+            return True
+
     def recover(self):
         if not self.journal.is_file():return
         state=json.loads(self.journal.read_text(encoding='utf-8'))
@@ -234,12 +259,21 @@ class Transaction:
                 state['reported']=True;self.write(state)
             self.receipt(state)
             return
+        if self.role=='native' and state['phase']=='downloading':
+            return state['job']['id']
         if state['phase'] in ('authorizing','prepared') and state['job']['expires']<=time.time():
+            self.record_pre_stop_failure(state,{'stage':'authorize','code':'expired'})
             self.finish(state,'failed',state['old_version'],'更新工作已過期，舊版持續運作')
             return
         if state['phase'] in SWITCH_PHASES:
             with self.coordination():
-                if self.adapter.health(state['target'],state['started'],timeout=2):self.finish(state,'healthy',state['target'])
+                timeout=2
+                # A broker restart must not shorten the worker's original health
+                # window to two seconds, or renew that window indefinitely.
+                if self.role=='native' and state['phase']=='restarting' and 'failure' not in state:
+                    elapsed=time.time()-state['started']
+                    if 0<=elapsed<60:timeout=max(timeout,60-elapsed)
+                if self.adapter.health(state['target'],state['started'],timeout=timeout):self.finish(state,'healthy',state['target'])
                 else:
                     self.adapter.rollback(state)
                     self.finish(state,'rolled_back',state['old_version'],failure_message(state['failure']) if state.get('failure') else '更新中斷，已回復前一版')
@@ -305,12 +339,12 @@ class Transaction:
             self.report(job,'applying',current)
             operation='probe'
             if self.adapter.probe(stage)!=manifest['version']:raise ValueError('程式實際版本與發布版本不符')
+            operation='authorize'
+            if time.time()>=job['expires']:raise ValueError('切換前更新授權已到期')
             state.update(stage=str(stage),phase='prepared');self.write(state)
         except RetryUpdate:raise
         except Exception as exc:
-            state['failure']=failure_details(operation,exc)
-            try:save(self.root/('last-update-failure-'+self.role+'.json'),{'job_id':job['id'],'target':manifest['version'],'failure':state['failure'],'time':time.time()})
-            except OSError:pass
+            self.record_pre_stop_failure(state,failure_details(operation,exc))
             labels={'preflight':'更新前檢查失敗','download':'更新下載失敗','archive_verify':'更新套件驗證失敗',
                 'capacity':'更新容量檢查未通過','extract':'更新暫存解壓失敗','verify':'更新暫存驗證失敗','authorize':'更新授權已失效','probe':'候選程式自我檢查失敗'}
             message=labels[operation]+'；舊版持續運作，尚未停止'
@@ -330,9 +364,9 @@ class Transaction:
             self.adapter.switch(state,self.write)
             operation='restarting'
             state['phase']='restarting';state['started']=time.time();self.write(state)
+            self.adapter.start(state,False)
             try:self.report(job,'restarting',manifest['version'])
             except ConnectionError:pass  # Already authorized; continue with locally verified bytes.
-            self.adapter.start(state,False)
             operation='health'
             if not self.adapter.health(manifest['version'],state['started'],timeout=60):raise OSError('新版未完成健康回報')
         except Exception as exc:

@@ -42,6 +42,11 @@ def register_package(store,manifest,temporary,actor,bundled=False):
         db.execute('BEGIN IMMEDIATE')
         same=db.execute('SELECT id FROM update_releases WHERE version=? AND id<>?',(manifest['version'],manifest['sha256'])).fetchone()
         if same:raise ManagementError(409,'同一版本已有不同成品；請使用新的版本號')
+        # A shared digest is also the release primary key. A different version
+        # must not overwrite the original deployment scope on an ignored insert.
+        if db.execute('SELECT 1 FROM update_releases WHERE id=? AND version<>?',
+                      (manifest['sha256'],manifest['version'])).fetchone():
+            raise ManagementError(409,'相同套件已登記為另一版本，請核對程式內容和發布版本')
         keep=update_retention.available(db,store)
         if len(keep)==update_retention.KEEP and packages.version(manifest['version'])<packages.version(keep[-1]['version']):
             raise ManagementError(409,'此套件早於目前最新五個可派送版本')
@@ -69,7 +74,22 @@ def catalog(db,signals=None,bundle=None,params=None,store=None):
     progress=update_progress.page(db,filters)
     for value in progress['jobs']:
         value['components']={r['role']:dict(r) for r in db.execute('SELECT role,state,version,error,received FROM update_status WHERE job_id=?',(value['id'],))}
+    from . import update_health
+    update_health.attach_jobs(db,progress['jobs'],time.time())
+    for value in progress['jobs']:
         value['delivery']=delivery(db,value,signals)
+        if value.get('cancel_requested') is not None:
+            pending=value['status']=='pending'
+            if pending:
+                reason=value['delivery']['message']
+                message='已登記取消，等待端點完成切換或回復。後續元件不再派送。'
+                if value['delivery']['code'] not in ('updating','awaiting_result'):
+                    message+=reason
+            elif value['status']=='failed':
+                message='後續派送已停止，請核對元件的回復或失敗結果。'
+            else:
+                message='已取消後續派送，已完成的元件保留目前版本。'
+            value['delivery']['message']=message
     presence=[dict(r) for r in db.execute('SELECT * FROM update_presence')]
     refresh=[dict(r) for r in db.execute('SELECT * FROM updater_refresh')]
     return {'releases':releases,'history_releases':history,'latest_release_id':latest,'server_release':release_scope.profile(__version__),'bundled_release':bundle,**progress,'presence':presence,'updater_refresh':refresh,'poll_seconds':30,'notification_protocol':1,'signature':'organization_pinned_ed25519','production_signing':'not_accepted'}
@@ -97,6 +117,15 @@ def delivery(db,job,signals=None):
             return result('awaiting_result','已開始切換，等候端點補報結果')
         return result('expired','工作已過期')
     if job['not_before']>now:return result('scheduled','尚未到排程時間')
+    from . import certificate_repairs
+    if job['status']=='reserved' and certificate_repairs.blocked(db,job['id']):
+        return result('certificate_repair','已保留更新，等待 MIS 核准修復及端點重新驗證憑證')
+    if job.get('update_health') and not any(c.get('state') in SWITCHING for c in job['components'].values()):
+        from . import update_health
+        hold=update_health.hold_reason(job['update_health'],job['version'])
+        if hold:return result('needs_check',hold)
+        waiting=update_health.wait_reason(job['update_health'],job['version'])
+        if waiting:return result('waiting_for_health',waiting)
     if db.execute("SELECT 1 FROM remote_sessions WHERE device_id=? AND status='active' AND expires>?",(did,now)).fetchone():return result('remote_assistance','等待遠端協助結束後更新')
     device=db.execute('SELECT last_seen FROM devices WHERE id=?',(did,)).fetchone()
     presence={p['role']:p for p in db.execute('SELECT * FROM update_presence WHERE device_id=?',(did,))}
@@ -107,6 +136,7 @@ def delivery(db,job,signals=None):
         if state=='work_conflict':return result(state,'等候端點的其他工作完成')
         if state=='needs_check':return result(state,'更新器版本過舊，需 MIS 核對單台')
         if state=='waiting':
+            if job.get('update_health',{}).get('connection_hint'):return result('partial','已預約，等候獨立更新器重新回報')
             if not device or not 0<=now-device['last_seen']<90:return result('offline','已預約，等候端點上線')
             return result('native_unreported','已預約，等候獨立更新器版本回報')
     for role in ('native','main'):
@@ -115,7 +145,11 @@ def delivery(db,job,signals=None):
         if role=='main' and job['components'].get('native',{}).get('state')!='healthy':return result('native_first','等待原生元件更新完成')
         if role=='main':
             row=db.execute('SELECT body,received FROM extended_status WHERE device_id=?',(did,)).fetchone()
-            machine=json.loads(row['body']).get('machine_agent',{}) if row else {}
+            from .policy_progress import mapping
+            machine=mapping(json.loads(row['body']).get('machine_agent')) if row else {}
+            if (job.get('update_health',{}).get('connection_hint') and machine.get('scope')=='machine'
+                    and c.get('state') not in SWITCHING):
+                return result('machine_agent_handoff','原生元件已完成，等候一般 Agent 恢復心跳')
             if row and now-row['received']<180 and machine.get('scope')=='machine' and machine.get('helpers')==0:
                 return result('machine_agent_handoff','全機 Agent 尚未啟動使用者收集器；等待全機移交，通知連線不代表更新完成')
         diag=diagnostics.get(role);p=presence.get(role)
@@ -152,6 +186,7 @@ def notify(db,user,body,signals):
     row=operator_job(db,jid)
     if row and row['retired']:return {**retired_job_response(),'connected_roles':[]}
     if not row or row['status'] not in ('pending','reserved') or row['expires']<=time.time():raise ManagementError(409,'只能通知尚未完成且未過期的更新工作')
+    if cancellation(db,jid):raise ManagementError(409,'已登記取消，等待原工作回報，不再發送更新通知')
     if db.execute("SELECT 1 FROM events WHERE device_id=? AND kind='update.notification_requested' AND received>?",(row['device_id'],time.time()-2)).fetchone():raise ManagementError(429,'剛剛已通知，請稍候查看狀態')
     connected=[r for r in ('native','main') if signals.connected(row['device_id'],r)]
     Store.event(db,row['device_id'],'update.notification_requested','info',{'actor':user['username'],'job_id':row['id'],'connected_roles':connected})
@@ -200,9 +235,13 @@ def create_jobs(db,user,body,store=None):
         raise ManagementError(400,'舊更新器檢查確認不正確')
     now=time.time();when,downgrade=schedule_options(body,now)
     required=release['deployment']['required_updater']
+    from . import update_health
+    observations=update_health.observations(db,ids)
     for did in ids:
-        if not db.execute('SELECT 1 FROM devices WHERE id=? AND revoked=0',(did,)).fetchone():
+        if did not in observations or observations[did]['revoked']:
             raise ManagementError(404,'找不到有效端點')
+        hold=update_health.hold_reason(update_health.evaluate(observations[did],now),release['version'])
+        if hold:raise ManagementError(409,hold)
         if dispatch.broker_state(db,did,required,now)!='ready' and not attested:
             raise ManagementError(409,'更新器尚未就緒，請使用派送預覽或確認單台更新前檢查')
         conflict=dispatch.conflicts(db,did,now)
@@ -210,14 +249,42 @@ def create_jobs(db,user,body,store=None):
     return {'job_ids':[record_job(db,did,release['id'],user,now,when,downgrade,attested) for did in ids]}
 
 
+def cancellation(db,jid):
+    return db.execute('SELECT actor,requested FROM update_cancel_requests WHERE job_id=?',(jid,)).fetchone()
+
+
 def cancel(db,user,body):
-    jid=body.get('job_id');row=operator_job(db,jid)
+    jid=body.get('job_id')
+    defer=body.get('defer_if_switching',False)
+    if (set(body)-{'job_id','defer_if_switching'} or type(defer) is not bool
+            or not isinstance(jid,str) or not re.fullmatch('[0-9a-f]{32}',jid)):
+        raise ManagementError(400,'取消更新工作欄位不正確')
+    if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+    row=operator_job(db,jid)
     if not row:raise ManagementError(404,'找不到更新工作')
     if row['retired']:return retired_job_response()
     from .updater_maintenance import active
     if active(db,row['device_id']):raise ManagementError(409,'更新器正在安全切換，請等待維護完成')
-    if db.execute("SELECT 1 FROM update_status WHERE job_id=? AND state IN ('applying','restarting')",(jid,)).fetchone():raise ManagementError(409,'端點正在切換程式，請等待完成或回復，不強制中斷')
+    if row['status']=='cancelled':return {'ok':True,'job_ids':[],'message':'這筆工作已取消'}
+    if row['status'] not in ('pending','reserved'):
+        raise ManagementError(409,'工作已結束，請重新整理查看元件結果')
+    if db.execute("SELECT 1 FROM update_status WHERE job_id=? AND state IN ('applying','restarting')",(jid,)).fetchone():
+        # Older clients did not explicitly ask to cancel the remaining work.
+        if not defer or row['status']!='pending':
+            raise ManagementError(409,'端點正在切換程式，請重新整理後登記取消後續派送')
+        now=time.time()
+        inserted=db.execute('INSERT INTO update_cancel_requests(job_id,actor,requested) VALUES (?,?,?) '
+                            'ON CONFLICT(job_id) DO NOTHING',(jid,user['username'],now)).rowcount
+        if inserted:
+            Store.event(db,row['device_id'],'update.cancel_requested','warning',
+                        {'actor':user['username'],'job_id':jid})
+        # Keep pending and the component states for conflict checks and late results.
+        # Do not wake a waiting client as if a new job had been issued.
+        return {'ok':True,'job_ids':[],'deferred':True,
+                'message':'已登記取消，等待端點完成切換或回復，後續元件不再派送。'}
     db.execute("UPDATE update_jobs SET status='cancelled' WHERE id=? AND status IN ('pending','reserved')",(jid,))
+    from .certificate_repairs import cancelled
+    cancelled(db,jid,user['username'],time.time())
     Store.event(db,row['device_id'],'update.cancelled','warning',{'actor':user['username'],'job_id':jid})
     return {'ok':True}
 
@@ -242,6 +309,8 @@ def switching(db,did,exclude=''):
 
 def work_blocked(db,did,now,job_id=''):
     from . import update_dispatch
+    from .certificate_repairs import blocked
+    if job_id and blocked(db,job_id):return 'certificate_repair'
     from .custom_settings import action_leased
     from .updater_maintenance import active
     if active(db,did):return 'updater_refresh'
@@ -282,8 +351,14 @@ def begin_download(db,device,jid,role,range_header):
     if role not in ('native','main') or role=='main' and native['state']!='healthy':
         raise ManagementError(409,'更新元件尚未取得下載資格')
     status=component(db,jid,role)
+    if status['state']!='applying' and cancellation(db,jid):
+        raise ManagementError(409,'已登記取消，不再開始其他下載')
     if status['state'] not in BUSY:
         raise ManagementError(409,'請先領取端點更新工作')
+    if status['state'] not in SWITCHING:
+        from . import update_health
+        hold=update_health.dispatch_hold(db,device['id'],now,job_scope(db,job)['version'])
+        if hold:raise ManagementError(423,hold)
     size=db.execute('SELECT envelope FROM update_releases WHERE id=?',(job['release_id'],)).fetchone()[0]
     size=json.loads(size)['payload']['bytes']
     offset=0
@@ -332,10 +407,18 @@ def save_status(db,device,body,role,current,now):
     closing=before['status']=='pending' and old['state'] in SWITCHING and state in FINISHED
     if state=='failed' and old['state'] not in SWITCHING and (before['status']=='cancelled' or before['expires']<=now):
         return {'ok':True,'terminal':True}
+    request=cancellation(db,jid)
+    if request and old['state'] not in SWITCHING:
+        raise ManagementError(409,'已登記取消，僅接受原切換元件的進度與結果')
     job=before if closing else valid_job(db,device,jid)
     if state=='applying' or state in ('downloading','verifying') and old['state'] not in SWITCHING:
         if work_blocked(db,device['id'],now,jid):
             raise ManagementError(423,'端點有其他工作，暫停這次更新')
+        # Re-evaluate on the final authorization, including a lost reply. Never
+        # block a terminal report or a rollback that was already authorized.
+        from . import update_health
+        hold=update_health.dispatch_hold(db,device['id'],now,job_scope(db,job)['version'])
+        if hold:raise ManagementError(423,hold)
         if busy_slots(db,role,now,jid)>=2:
             raise ManagementError(429,'等待同類元件的分批更新名額')
     if state=='healthy':
@@ -343,17 +426,43 @@ def save_status(db,device,body,role,current,now):
         if current!=target:raise ManagementError(409,'健康版本與目標版本不符')
     if role=='main' and state not in ('waiting','failed') and component(db,jid,'native')['state']!='healthy':
         raise ManagementError(409,'等待受保護元件更新完成')
-    if old['state'] in SWITCHING and state in ('waiting','downloading','verifying'):
+    if old['state'] in SWITCHING and state in ('queued','waiting','downloading','verifying'):
         return {'ok':True}  # A lost authorization reply must not reopen cancellation.
     if old['state']=='restarting' and state=='applying':
         raise ManagementError(409,'端點已開始切換，請先恢復原交易')
-    record_presence(db,device['id'],role,current,'',now)
+    # "restarting" carries the intended version, not a verified health result.
+    # Retain the last observed version until a poll or a terminal report.
+    if state!='restarting':
+        record_presence(db,device['id'],role,current,'',now)
     db.execute('UPDATE update_status SET state=?,version=?,error=?,received=? WHERE job_id=? AND role=?',
                (state,current,error,now,jid,role))
     states=[r[0] for r in db.execute('SELECT state FROM update_status WHERE job_id=?',(jid,))]
     status='completed' if all(s=='healthy' for s in states) else 'failed' if any(s in ('rolled_back','failed') for s in states) else 'pending'
+    if request:
+        # In the same transaction as the last result, close BEFORE the next role
+        # can poll. Even two healthy roles must not authorize broker maintenance.
+        if SWITCHING.intersection(states):
+            status='pending'
+        else:
+            status='failed' if status=='failed' else 'cancelled'
+            Store.event(db,device['id'],'update.cancelled' if status=='cancelled' else 'update.cancel_resolved',
+                        'warning',{'actor':request['actor'],'job_id':jid,'role':role,'result':state,
+                                   'reason':'after_switch'})
     db.execute('UPDATE update_jobs SET status=? WHERE id=?',(status,jid))
     return {'ok':True}
+
+
+def closed_download(db,did,jid,now):
+    if not isinstance(jid,str) or not re.fullmatch('[0-9a-f]{32}',jid):return None
+    job=db.execute('SELECT status,expires,release_id FROM update_jobs WHERE id=? AND device_id=?',(jid,did)).fetchone()
+    if not job or job['status'] not in ('cancelled','pending','reserved'):return None
+    if job['status']!='cancelled' and job['expires']>now:return None
+    native=component(db,jid,'native')
+    main=component(db,jid,'main')
+    if not native or native['state'] not in ('queued','waiting','downloading','verifying'):return None
+    if not main or main['state'] in SWITCHING:return None
+    return {'job_id':jid,'device_id':did,'release_id':job['release_id'],
+            'reason':'cancelled' if job['status']=='cancelled' else 'expired'}
 
 
 def agent_route(store,db,device,path,body):
@@ -375,8 +484,12 @@ def agent_route(store,db,device,path,body):
     record_presence(db,did,role,current,broker,now)
     if role=='native' and broker:
         update_dispatch.observe(db,did,broker,now)
+        if body.get('interrupted_download'):
+            closed=closed_download(db,did,body['interrupted_download'],now)
+            if closed:return {'job':None,'closed_download':closed}
     machine=db.execute('SELECT body FROM extended_status WHERE device_id=?',(did,)).fetchone()
-    machine_scope=json.loads(machine[0]).get('machine_agent',{}) if machine else {}
+    from .policy_progress import mapping,ONLINE_SECONDS
+    machine_scope=mapping(json.loads(machine[0]).get('machine_agent')) if machine else {}
     if role=='main' and machine_scope.get('scope')=='machine' and body.get('machine_scope') is not True:
         return {'job':None,'waiting_for':'machine_agent_handoff'}
     block=work_blocked(db,did,now)
@@ -388,6 +501,14 @@ def agent_route(store,db,device,path,body):
     if block:return {'job':None,'waiting_for':block}
     scope=job_scope(db,row)
     state=component(db,row['id'],role)
+    # A lost applying reply may require replay of that same authorization.
+    # Recovery after restarting is local and needs only the status endpoint.
+    if state['state']!='applying' and cancellation(db,row['id']):
+        return {'job':None,'waiting_for':'cancellation'}
+    if state['state'] in ('queued','waiting','downloading','verifying'):
+        from . import update_health
+        if update_health.dispatch_hold(db,did,now,scope['version']):
+            return {'job':None,'waiting_for':'needs_check'}
     if role=='native' and state['state'] in ('queued','waiting') and scope['scope']=='server_only':
         return {'job':None,'waiting_for':'server_only_release_not_required'}
     if row['status']=='reserved':
@@ -396,6 +517,10 @@ def agent_route(store,db,device,path,body):
         if ready!='ready':return {'job':None,'waiting_for':ready}
     if state['state'] in FINISHED:return {'job':None}
     if role=='main' and component(db,row['id'],'native')['state']!='healthy':return {'job':None,'waiting_for':'native'}
+    if role=='main' and body.get('machine_scope') is True and state['state'] not in SWITCHING:
+        heartbeat=db.execute("SELECT last_seen,json_extract(inventory,'$.agent_version') FROM devices WHERE id=?",(did,)).fetchone()
+        if not heartbeat or not 0<=now-heartbeat[0]<ONLINE_SECONDS or heartbeat[1]!=current:
+            return {'job':None,'waiting_for':'main_heartbeat'}
     if state['state']=='waiting' and state['error'] and now-state['received']<8+int(row['id'][-2:],16)%18:
         return {'job':None,'waiting_for':'retry_delay'}
     if state['state'] in ('queued','waiting') or state['state'] in ('downloading','verifying') and now-state['received']>=SLOT_SECONDS:

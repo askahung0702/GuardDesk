@@ -247,7 +247,15 @@ class Windows(ProtectedFiles):
         from .installer_trust import verify_programs
         try: verify_programs(path)
         except (OSError, ValueError) as exc:
-            raise PermissionError('GUARDDESK_STAGE=installer_trust\n受保護程式的簽章或公司發行者未能確認，請 MIS 核對現有版本。') from exc
+            role={'usbcontrol':'既有原生元件','updater':'既有獨立更新器'}.get(path.name.casefold(),'安裝元件')
+            detail=f'{role}的簽章或公司發行者未能確認，請 MIS 核對安裝來源。'
+            try:
+                packages.plain(path/'GuardDesk.exe').stat()
+            except FileNotFoundError:
+                detail=f'{role}缺少必要的執行檔，請保留現場並由資安人員查核防護紀錄。'
+            except (OSError,ValueError):
+                pass
+            raise PermissionError('GUARDDESK_STAGE=installer_trust\n'+detail+' 已停止操作，請勿強制覆寫或重新註冊。') from exc
 
     def public_runtime(self,stage):
         from .context_permissions import prepare_staged_runtime
@@ -391,6 +399,12 @@ def install(config,action,source,platform=None,*,remote_test=False):
     if action not in ('Install','Uninstall','Status'):raise ValueError('安裝動作不正確')
     from .installer_trust import require_staged_runtime
     require_staged_runtime(source)
+    if action=='Install':
+        from .machine_service import enabled as full_service
+        from .remote_trial import enabled as trial
+        if full_service() and not trial():
+            from .installation_health import require_machine_publisher
+            require_machine_publisher()
     config=packages.plain(config);settings=read_json(config)
     did=settings.get('device_id')
     if not isinstance(did,str) or not re.fullmatch('[0-9a-f]{24}',did):raise ValueError('端點識別碼不正確')

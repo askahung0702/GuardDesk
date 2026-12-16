@@ -3,7 +3,7 @@ import json
 import ipaddress
 import re
 import time
-from . import defender_incident,native_usb,policy_progress,removal
+from . import defender_incident,native_usb,policy_progress,removal,update_health
 from .management import ManagementError
 
 
@@ -19,9 +19,11 @@ def set_health(device, now):
 
 def catalog(db,plane):
     devices=[];now=time.time()
+    observations=update_health.observations(db)
     for row in db.execute('SELECT id,name,registered_name,department,last_seen,policy_version,policy_fingerprint,revoked,inventory,group_id,management_revision,last_address,enrolled_at,last_contact,heartbeat_only,mode_revision,mode_ack,last_offline_seconds,defender_health FROM devices ORDER BY last_seen DESC'):
         device=dict(row);device['inventory']=json.loads(device['inventory'])
         set_health(device,now)
+        device['update_health']=update_health.evaluate(observations.get(device['id']),now)
         effective=plane.bundle(device)
         device['native_usb']=native_usb.snapshot(db,device['id'],effective['body']['usb_mode'])
         ext=db.execute('SELECT body,received FROM extended_status WHERE device_id=?',(device['id'],)).fetchone()
@@ -72,7 +74,7 @@ def page(db,plane,params):
     health=params.get('health',['all'])[0];sort=params.get('sort',['name'])[0]
     try:offset=int(params.get('offset',['0'])[0])
     except (ValueError,TypeError):raise ManagementError(400,'端點分頁不正確')
-    if not 0<=offset<=100000 or health not in ('all','partial','offline','quarantined','restored_pending','pending','backlog','failed') or sort not in ('name','seen','backlog'):raise ManagementError(400,'端點篩選不正確')
+    if not 0<=offset<=100000 or health not in ('all','partial','offline','quarantined','restored_pending','pending','backlog','failed','review','unverified') or sort not in ('name','seen','backlog'):raise ManagementError(400,'端點篩選不正確')
     if group not in ('all','unassigned','revoked') and group not in plane.groups:raise ManagementError(400,'群組不存在')
     def backlog(d):
         try:return max(0,int(policy_progress.mapping(d['inventory'].get('outbox')).get('pending',0)))
@@ -83,6 +85,8 @@ def page(db,plane,params):
         if group=='unassigned' and d['group_id']:continue
         if group in plane.groups and group not in [g['id'] for g in plane.chain(d['group_id'])]:continue
         if not matches_query(d,query):continue
+        if health=='review' and not d['update_health']['review']:continue
+        if health=='unverified' and d['update_health']['verified']:continue
         pending=backlog(d)
         if health in ('offline','partial','quarantined','restored_pending') and d['availability']!=health:
             continue

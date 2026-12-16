@@ -100,11 +100,22 @@ class Store:
             CREATE INDEX IF NOT EXISTS update_jobs_status_created ON update_jobs(status,created DESC,id DESC);
             CREATE INDEX IF NOT EXISTS update_jobs_release_created ON update_jobs(release_id,created DESC,id DESC);
             CREATE TABLE IF NOT EXISTS update_status(job_id TEXT NOT NULL REFERENCES update_jobs(id),role TEXT NOT NULL,state TEXT NOT NULL,version TEXT NOT NULL,error TEXT NOT NULL,received REAL NOT NULL,PRIMARY KEY(job_id,role));
+            CREATE TABLE IF NOT EXISTS update_cancel_requests(
+                job_id TEXT PRIMARY KEY REFERENCES update_jobs(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL, requested REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS update_presence(device_id TEXT NOT NULL REFERENCES devices(id),role TEXT NOT NULL,version TEXT NOT NULL,received REAL NOT NULL,broker_version TEXT NOT NULL DEFAULT '',PRIMARY KEY(device_id,role));
             CREATE TABLE IF NOT EXISTS update_broker_presence(device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,version TEXT NOT NULL,received REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS update_dispatch_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,expires REAL NOT NULL,plan TEXT NOT NULL,result TEXT);
             CREATE INDEX IF NOT EXISTS update_dispatch_preview_expiry ON update_dispatch_previews(expires);
             CREATE TABLE IF NOT EXISTS update_dispatch_jobs(job_id TEXT PRIMARY KEY REFERENCES update_jobs(id) ON DELETE CASCADE,legacy_preflight INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS certificate_repairs(
+                id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                job_id TEXT UNIQUE REFERENCES update_jobs(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,state TEXT NOT NULL,actor TEXT NOT NULL,created REAL NOT NULL,
+                expires REAL NOT NULL,approved_by TEXT,approved_at REAL,challenge TEXT NOT NULL,
+                requested REAL NOT NULL,worker TEXT NOT NULL,finished REAL);
+            CREATE INDEX IF NOT EXISTS certificate_repairs_device ON certificate_repairs(device_id,created DESC);
+            CREATE UNIQUE INDEX IF NOT EXISTS certificate_repairs_open ON certificate_repairs(device_id) WHERE finished IS NULL;
             CREATE TABLE IF NOT EXISTS update_retired_packages(release_id TEXT PRIMARY KEY REFERENCES update_releases(id),removed REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS update_downloads(id TEXT PRIMARY KEY,job_id TEXT NOT NULL REFERENCES update_jobs(id) ON DELETE CASCADE,role TEXT NOT NULL,expires REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS update_download_expiry ON update_downloads(expires);

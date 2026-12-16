@@ -95,8 +95,18 @@ def tmp_file(path):
     return ntpath.basename(os.fspath(path)).partition(':')[0].lower().endswith('.tmp')
 
 
+@lru_cache(maxsize=256)
+def _directory_rule(rule):
+    """Bounded by rule text. Never cache an observed filename or a policy decision."""
+    root = normalized_path(rule)
+    return root, root.rstrip('\\') + '\\'
+
+
 def matches_extra(path,extra,*,directory=False):
-    p=normalized_path(path)
+    return _matches_extra(path, normalized_path(path), extra, directory)
+
+
+def _matches_extra(path, p, extra, directory):
     for rule in extra:
         if rule==TMP_FILE_RULE:
             if not directory and tmp_file(path):return True
@@ -115,8 +125,10 @@ def matches_extra(path,extra,*,directory=False):
                 (bool(actual) and actual not in ('.','..')) if expected=='{user}' else actual==expected
                 for actual,expected in zip(parts,template)):
                 return True
-        elif p==normalized_path(rule) or p.startswith(normalized_path(rule).rstrip('\\')+'\\'):
-            return True
+        else:
+            root, prefix = _directory_rule(rule)
+            if p == root or p.startswith(prefix):
+                return True
     return False
 
 
@@ -214,14 +226,16 @@ def profile_hive(path):
 def excluded(path, extra=(), runtime=None, *, directory=False):
     p=normalized_path(path)
     if internal_health_path(p):return True
-    if matches_extra(path,extra,directory=directory):return True
+    if extra and _matches_extra(path,p,extra,directory):return True
     if installer_rollback_path(p):return True
     system=os.environ.get('SystemRoot',r'C:\Windows')
     defaults=[system,r'C:\$Recycle.Bin',r'C:\System Volume Information']
     defaults += [os.environ.get('ProgramFiles',r'C:\Program Files'),os.environ.get('ProgramFiles(x86)',r'C:\Program Files (x86)')]
     defaults += [str(runtime)] if runtime else []
-    if any(p==normalized_path(d) or p.startswith(normalized_path(d).rstrip('\\')+'\\') for d in defaults):
-        return True
+    for rule in defaults:
+        root, prefix = _directory_rule(rule)
+        if p == root or p.startswith(prefix):
+            return True
     if any(part in ('$recycle.bin','system volume information') for part in p.split('\\')):
         return True
     startup=r'\start menu\programs\startup'

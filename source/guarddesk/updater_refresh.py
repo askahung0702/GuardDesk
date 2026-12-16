@@ -72,6 +72,8 @@ class WindowsAdapter:
         return tuple(packages.plain(self.program/(prefix+jid)) for prefix in ('Updater.stage-','Updater.rollback-','Updater.failed-'))
     def baseline(self):
         verify_update_programs(self.current)
+        from .installation_health import require_installed
+        require_installed(self.agent,self.native)
         return {p.relative_to(self.current).as_posix():packages.file_hash(p) for p in self.current.rglob('*') if p.is_file()}
     def stage(self,job,manifest):
         from .update_native import protected_tree
@@ -160,7 +162,8 @@ class Refresh:
     def finish(self,state,phase):
         state['phase']=phase;state['reported']=False;save(self.state,state)
         try:
-            self.agent.call('/api/agent/updater/complete',{'id':state['lease_id'],'state':phase})
+            reply=self.agent.call('/api/agent/updater/complete',{'id':state['lease_id'],'state':phase})
+            if not isinstance(reply,dict) or reply.get('ok') is not True:return
             state['reported']=True;save(self.state,state)
         except ConnectionError:pass  # Keep durable local result; lease expires safely.
     def recover(self):
@@ -199,7 +202,8 @@ class Refresh:
             state['old_files']=self.adapter.baseline()
             self.adapter.cleanup(job['id']);self.adapter.stage(job,manifest)
             if lease['expires']-time.time()<150:raise OSError('維護授權剩餘時間不足，不停止原更新器')
-        except Exception:
+        except Exception as exc:
+            state.update(failure=failure_details('preflight',exc),before_stop_lease=envelope)
             self.finish(state,'failed');raise
         save(self.state,state)
         operation='stopping'
@@ -237,8 +241,11 @@ def start(agent,stop):
                 try:
                     if refresh is None:refresh=Refresh(agent,WindowsAdapter(agent))
                     refresh.step()
+                    agent.updater_check='ok'
                 except Exception as exc:
                     # No raw exception text or credentials in shared logs/API.
+                    from .native_browser_identity import IdentityError
+                    agent.updater_check='identity_error' if isinstance(exc,IdentityError) else 'error'
                     try:save(agent.config_path.parent/'updater-refresh-error.json',{'error_type':type(exc).__name__,'time':time.time()})
                     except (OSError,ValueError):pass
                 stop.wait(15)

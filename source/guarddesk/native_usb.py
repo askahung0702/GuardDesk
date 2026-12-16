@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 from . import __version__
+from . import installation_health
 from .agent import Agent
 from .management import ControlPlane
 from .performance import background_work
@@ -36,6 +37,7 @@ def readback_matches(mode,registry):
 
 
 def accept_status(db,device,body):
+    from . import certificate_repairs
     policy=validate_packet(body)
     status=body.get('status');registry=body.get('registry',{})
     if status not in ('configured_replug_required','failed','restored') or not isinstance(registry,dict) or not set(registry)<={'Deny_Read','Deny_Write'}:
@@ -58,12 +60,22 @@ def accept_status(db,device,body):
             if type(value) is not int or not 0<=value<=1<<50:raise ValueError('USB 記憶體回報不正確')
             memory[key]=value
     report['resources']={'cpu_machine_percent':cpu,**memory}
-    old=db.execute('SELECT body FROM native_usb_status WHERE device_id=?',(device['id'],)).fetchone()
-    state={k:v for k,v in report.items() if k!='resources'}
-    if not old or {k:v for k,v in json.loads(old[0]).items() if k!='resources'}!=state:
+    if 'installation_health' in body:
+        evidence=installation_health.sanitize(body['installation_health'])
+        if not evidence:raise ValueError('安裝診斷欄位不正確')
+        report['installation_health']=evidence
+    certificate_repairs.read_diagnostics(body,report)
+    old=db.execute('SELECT body,received FROM native_usb_status WHERE device_id=?',(device['id'],)).fetchone()
+    if report.get('publisher_expires'):
+        previous=certificate_repairs.expiry_level(json.loads(old[0]).get('publisher_expires'),old[1]) if old else None
+        certificate_repairs.warn_expiry(db,device['id'],report['publisher_expires'],previous,time.time())
+    # Keep transient diagnostics in the current snapshot, out of the USB audit stream.
+    transient=('resources','installation_health','publisher_expires')
+    state={k:v for k,v in report.items() if k not in transient}
+    if not old or {k:v for k,v in json.loads(old[0]).items() if k not in transient}!=state:
         Store.event(db,device['id'],'usb.native_status','warning' if status=='failed' else 'info',state)
     db.execute('INSERT OR REPLACE INTO native_usb_status VALUES (?,?,?)',(device['id'],canonical(report),time.time()))
-    return {'ok':True}
+    return certificate_repairs.reply(db,device['id'],body,report)
 
 
 def snapshot(db,device_id,expected_mode):
@@ -106,8 +118,12 @@ class UsbWorker:
         except OSError as exc:report={**policy,'status':'failed','registry':{},'error':str(exc)[:500],'worker_version':__version__}
         report['removal_keep_process_audit']=True
         report['resources']=self.agent._process_sampler.sample()
+        evidence=installation_health.snapshot(self.agent,details=report)
+        if evidence:report['installation_health']=evidence
         with self.agent.db() as db:db.execute("INSERT OR REPLACE INTO state VALUES ('native_usb_report',?)",(canonical(report),))
-        if online:self.agent.call('/api/agent/native-usb-status',report)
+        if online:
+            reply=self.agent.call('/api/agent/native-usb-status',report)
+            if isinstance(reply,dict):installation_health.request_check(self.agent,reply.get('certificate_check'))
         return report
 
     def restore(self,*,pause=False):
@@ -122,7 +138,7 @@ class UsbWorker:
             result=NetworkLease(recovery).restore()
             if result.get('state')=='conflict':raise OSError('網路設定有外部變更，保留現場並交 MIS 核對')
         backup=self.controls.directory/'usb-original.json'
-        if not backup.exists():return {'status':'nothing_to_restore'}
+        if not backup.exists() and not (self.controls.directory/'usb-managed.json').exists():return {'status':'nothing_to_restore'}
         result=self.controls.apply_usb('allow')
         report={'version':0,'usb_mode':'allow','status':'restored','registry':result['registry'],'worker_version':__version__}
         if not pause:
@@ -180,10 +196,14 @@ class UsbWorker:
 
     def run(self,stop,extended=False):
         from .single_instance import machine_instance
+        from .machine_service import enabled as full_service
+        require_trust=extended and full_service() and bool(self.agent.config.get('update_key'))
         if not is_admin():raise PermissionError('USB 背景工作需要系統管理員／SYSTEM 權限')
         with machine_instance('usb',self.agent.config['device_id']),background_work(),self.agent.wal_session():
             if extended and self.agent.config.get('update_key'):
                 from .updater_refresh import start
+                try:installation_health.start(self.agent,stop)
+                except (OSError,RuntimeError,KeyError,ValueError):pass  # optional diagnostics must not stop the worker
                 start(self.agent,stop)
             from .application_control import ExtendedWorker
             if extended:
@@ -233,7 +253,13 @@ class UsbWorker:
                             if companion:
                                 companion.configure()
                                 if self.agent.idle_revision:continue
-                            if self.machine_sessions:self.machine_sessions.report_main_update()
+                            # An older broker reads only native-health.json. Send the
+                            # diagnostic first, but never confirm an unverified install.
+                            evidence=installation_health.snapshot(self.agent) if require_trust else None
+                            if require_trust and not installation_health.complete(evidence):
+                                next_sync=time.monotonic()+(30 if evidence else 5)
+                                stop.wait(5)
+                                continue
                             if self.agent.config.get('update_key'):
                                 from .update_client import save
                                 health={'version':__version__,'time':time.time(),'pid':os.getpid()}
@@ -243,6 +269,9 @@ class UsbWorker:
                                     health['session_startup']=session_diagnostics(self.machine_sessions.snapshot())
                                     health['process_diagnostics']=self.machine_sessions.local_process_diagnostics()
                                 save(self.agent.config_path.parent/'native-health.json',health)
+                            # Main's optional poll can time out. The broker must
+                            # already be able to observe verified native health.
+                            if self.machine_sessions:self.machine_sessions.report_main_update()
                             next_sync=time.monotonic()+30;gate.success()
                         elif companion:
                             # Local collectors continue while the center lane

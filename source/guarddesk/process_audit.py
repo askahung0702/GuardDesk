@@ -1,5 +1,6 @@
 """Query audit policy via Win32 and configure via auditpol, without scripts."""
 import ctypes
+from ctypes import wintypes as w
 import json
 import os
 import subprocess
@@ -10,6 +11,23 @@ from pathlib import Path
 
 IDS=('{0CCE922B-69AE-11D9-BED3-505054503030}','{0CCE922C-69AE-11D9-BED3-505054503030}')
 _PRIVILEGE_LOCK=threading.RLock()
+
+
+# ctypes retains POINTER target types. Share layouts only, never per-call values or handles.
+class Luid(ctypes.Structure):
+    _fields_ = [('low',w.DWORD),('high',w.LONG)]
+
+
+class Privileges(ctypes.Structure):
+    _fields_ = [('count',w.DWORD),('luid',Luid),('attributes',w.DWORD)]
+
+
+class Guid(ctypes.Structure):
+    _fields_ = [('a',w.DWORD),('b',w.WORD),('c',w.WORD),('d',ctypes.c_ubyte*8)]
+
+
+class Info(ctypes.Structure):
+    _fields_ = [('guid',Guid),('flags',w.ULONG),('category',Guid)]
 
 
 class ProcessAuditConflict(OSError):
@@ -34,9 +52,6 @@ def security_privilege(api,name='SeSecurityPrivilege'):
 
 @contextmanager
 def _security_privilege(api,name):
-    from ctypes import wintypes as w
-    class Luid(ctypes.Structure):_fields_=[('low',w.DWORD),('high',w.LONG)]
-    class Privileges(ctypes.Structure):_fields_=[('count',w.DWORD),('luid',Luid),('attributes',w.DWORD)]
     api.OpenProcessToken.argtypes=[w.HANDLE,w.DWORD,ctypes.POINTER(w.HANDLE)];api.OpenProcessToken.restype=w.BOOL
     api.LookupPrivilegeValueW.argtypes=[w.LPCWSTR,w.LPCWSTR,ctypes.POINTER(Luid)];api.LookupPrivilegeValueW.restype=w.BOOL
     api.AdjustTokenPrivileges.argtypes=[w.HANDLE,w.BOOL,ctypes.POINTER(Privileges),w.DWORD,ctypes.POINTER(Privileges),ctypes.POINTER(w.DWORD)];api.AdjustTokenPrivileges.restype=w.BOOL
@@ -62,9 +77,6 @@ def normalized_flags(value):
 
 def read_flags(directory,ids=IDS):
     if os.name!='nt':raise OSError('Windows process auditing requires Windows')
-    from ctypes import wintypes as w
-    class Guid(ctypes.Structure):_fields_=[('a',w.DWORD),('b',w.WORD),('c',w.WORD),('d',ctypes.c_ubyte*8)]
-    class Info(ctypes.Structure):_fields_=[('guid',Guid),('flags',w.ULONG),('category',Guid)]
     api=ctypes.WinDLL('advapi32',use_last_error=True)
     api.AuditQuerySystemPolicy.argtypes=[ctypes.POINTER(Guid),w.ULONG,ctypes.POINTER(ctypes.POINTER(Info))];api.AuditQuerySystemPolicy.restype=ctypes.c_ubyte
     api.AuditFree.argtypes=[ctypes.c_void_p];api.AuditFree.restype=None

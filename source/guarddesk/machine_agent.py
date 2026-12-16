@@ -685,18 +685,30 @@ class Supervisor:
                         self.stop.set()
                     return
 
+    def confirmed_session(self):
+        # Reuse the installation receipt checks (including SID, logon generation
+        # and freshness). Local attempts remain useful for diagnostics only.
+        for session,state in self.router.sessions().items():
+            try:
+                if self.router.session_heartbeat_status(session,state['sid'])['confirmed']:
+                    return session,state['sid'],state['logon']
+            except PermissionError:
+                continue
+        return None
+
     def report_main_update(self):
         from .remote_trial import enabled
         if enabled():return
         # This user code is in the same protected native tree. Its version is
         # acknowledged only after a real session heartbeat, not merely a task
         # registration/native version. The existing updater still does switching.
-        if not any(v==__version__ and time.monotonic()-stamp<90 for v,stamp in self.router.ready.values()):return
+        confirmed=self.confirmed_session()
+        if confirmed is None:return
         reply=self.agent.call('/api/agent/updates/poll',{'role':'main','version':__version__,'machine_scope':True})
-        if not reply.get('job'):return
+        if not isinstance(reply,dict) or not reply.get('job'):return
         from .update_client import validate_job
         job,manifest=validate_job(reply['job'],self.agent.config['update_key'],self.agent.config['device_id'])
-        if manifest['version']==__version__:
+        if manifest['version']==__version__ and self.confirmed_session()==confirmed:
             self.agent.call('/api/agent/updates/status',{'job_id':job['id'],'role':'main',
                 'state':'healthy','version':__version__,'error':''})
 

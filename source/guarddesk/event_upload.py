@@ -134,6 +134,24 @@ def document_event_keys(device_id, kind, occurred, details):
     return None,None
 
 
+def visit_identity(event_id, domain_id):
+    """Only domain-mode visits use the collector's shared per-second identity."""
+    return 'obs:' + domain_id if domain_id is not None else 'id:' + event_id
+
+
+def confirmed_visits(db, device_id, visits):
+    """One indexed lookup per bounded history page. Pending or stale IDs must retry."""
+    if not device_id or not visits:
+        return set()
+    keys = {canonical([device_id, visit_identity(eid, domain_id)]): eid
+            for eid, domain_id in visits.items()}
+    now = time.time()
+    placeholders = ','.join('?' for _ in keys)
+    rows = db.execute(f'SELECT observation FROM upload_receipts WHERE observation IN ({placeholders}) '
+                      'AND acknowledged BETWEEN ? AND ?', (*keys, now - RECEIPT_SECONDS, now))
+    return {keys[row[0]] for row in rows}
+
+
 def observation(event, device_id):
     """Only correlate independent envelopes when the collector identifies the operation."""
     details = event['details']
@@ -143,7 +161,7 @@ def observation(event, device_id):
         domain_id = audit_collection.domain_visit_id(device_id, event['occurred'], details)
         if domain_id is not None:
             # Also group older queued visits after the current policy redacts their URL.
-            return 'obs:' + domain_id
+            return visit_identity(event['event_id'], domain_id)
     windows_record = (source in ('windows_security', 'windows_applocker')
                       and type(details.get('record_id')) is int
                       and type(details.get('windows_event_id')) is int)
@@ -258,7 +276,11 @@ def confirm(db, keys, accepted):
 
 
 def remember(db, keys, accepted, stamp):
-    db.executemany('INSERT OR REPLACE INTO upload_receipts VALUES (?,?,?)',
+    # confirm() has already marked reserved IDs and their aliases. Fill missing
+    # receipts and refresh stale ones without deleting and re-indexing them.
+    db.executemany('INSERT INTO upload_receipts VALUES (?,?,?) ON CONFLICT(observation) '
+                   'DO UPDATE SET wire_id=excluded.wire_id, acknowledged=excluded.acknowledged '
+                   'WHERE wire_id IS NOT excluded.wire_id OR acknowledged IS NOT excluded.acknowledged',
                    ((key, eid, stamp) for key, eid in keys.items() if eid in accepted))
     db.execute('DELETE FROM upload_receipts WHERE rowid IN (SELECT rowid FROM upload_receipts '
                'WHERE acknowledged < ? ORDER BY acknowledged LIMIT 200)', (stamp - RECEIPT_SECONDS,))

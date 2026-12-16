@@ -337,8 +337,10 @@ class Platform:
     def listen(self,router): return Listener(router)
     def can_launch(self):
         from .protected_files import assert_quiescent
+        from .remote_trial import enabled
         try:
-            assert_quiescent(self.agent.config_path.parent)
+            config=None if enabled() else getattr(self.agent,'config',None)
+            assert_quiescent(self.agent.config_path.parent,session_config=config)
             self.handoff={'status':'ready'};return True
         except (OSError,ValueError) as exc:
             self.handoff={'status':'waiting','code':getattr(exc,'code','journal_unavailable')};return False

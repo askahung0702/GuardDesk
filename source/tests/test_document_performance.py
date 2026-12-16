@@ -12,6 +12,21 @@ from guarddesk import file_access as access,document_context as context
 
 
 class DocumentPerformanceTest(unittest.TestCase):
+    def test_literal_directories_reuse_only_rule_paths_and_respect_in_place_changes(self):
+        from guarddesk import file_exclusions as exclusions
+        rules = [r'D:\Synthetic\Example']
+        with patch.object(exclusions, 'normalized_path', wraps=exclusions.normalized_path) as normalize:
+            for n in range(100):
+                self.assertFalse(exclusions.excluded(fr'D:\Synthetic\Example2\{n}.txt', rules))
+            self.assertLessEqual(sum(call.args[0] == rules[0] for call in normalize.call_args_list), 1)
+        self.assertTrue(exclusions.excluded(r'd:\synthetic\EXAMPLE', rules))
+        self.assertTrue(exclusions.excluded(r'D:\Synthetic\Example\child', rules))
+        rules[0] = 'D:/Synthetic/Example2/'
+        self.assertFalse(exclusions.excluded(r'D:\Synthetic\Example\child', rules))
+        self.assertTrue(exclusions.excluded(r'D:\Synthetic\Example2\child', rules))
+        rules.clear()
+        self.assertFalse(exclusions.excluded(r'D:\Synthetic\Example2\child', rules))
+
     def test_filter_reuses_validated_policy_but_applies_mutations_and_clear(self):
         f=access.Filter();rules=[access.PROCESS+'background.exe']
         item={'path':r'C:\Owned\empty.txt','process_id':123456,'process':r'C:\Apps\background.exe',

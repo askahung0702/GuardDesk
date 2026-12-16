@@ -104,8 +104,12 @@ class CandidateQueue:
                                        ((key,event_id) for key in aliases))
                     db.execute('INSERT INTO document_copy_outbox VALUES (?)',(event_id,));accepted+=1
             gap+=overflow
-            db.execute("INSERT OR REPLACE INTO state VALUES('document_copy_overflow',?)",(str(gap),))
-            db.execute("INSERT OR REPLACE INTO state VALUES('document_trace_loss',?)",(str(loss),))
+            # An absent counter means zero. Persist both increments and resets
+            # in this transaction, without rewriting zeros on every batch.
+            if gap != (int(row[0]) if row else 0):
+                db.execute("INSERT OR REPLACE INTO state VALUES('document_copy_overflow',?)",(str(gap),))
+            if loss != (int(lost[0]) if lost else 0):
+                db.execute("INSERT OR REPLACE INTO state VALUES('document_trace_loss',?)",(str(loss),))
         # Only consume memory after the entire transaction committed. A database
         # failure leaves this bounded batch available for the next attempt.
         self.initialized=True;del self.buffer[:len(batch)];self.overflow-=overflow;self.trace_loss-=trace_loss

@@ -102,6 +102,26 @@ def protected_browser_image(path):
         raise IdentityError('image_permissions_untrusted', native_code=getattr(exc, 'winerror', None)) from None
 
 
+# ctypes retains POINTER target types. Share layouts only, never per-call values or handles.
+class Guid(ctypes.Structure):
+    _fields_ = [('value', ctypes.c_ubyte * 16)]
+
+
+class File(ctypes.Structure):
+    _fields_ = [('size', w.DWORD), ('path', w.LPCWSTR), ('handle', w.HANDLE), ('subject', w.LPVOID)]
+
+
+class Data(ctypes.Structure):
+    _fields_ = [('size', w.DWORD), ('callback', w.LPVOID), ('client', w.LPVOID),
+                ('ui', w.DWORD), ('revocation', w.DWORD), ('choice', w.DWORD),
+                ('file', ctypes.POINTER(File)), ('action', w.DWORD), ('state', w.HANDLE),
+                ('url', w.LPWSTR), ('flags', w.DWORD), ('context', w.DWORD), ('settings', w.LPVOID)]
+
+
+class CertPrefix(ctypes.Structure):
+    _fields_ = [('size', w.DWORD), ('certificate', w.LPVOID)]
+
+
 def signed_publisher(path, *, certificate_sha256=False):
     """Authenticode + cached chain revocation, no UI or network retrieval.
 
@@ -112,17 +132,6 @@ def signed_publisher(path, *, certificate_sha256=False):
     _windows()
     trust = ctypes.WinDLL('wintrust', use_last_error=True)
     crypt = ctypes.WinDLL('crypt32', use_last_error=True)
-    class Guid(ctypes.Structure):
-        _fields_ = [('value', ctypes.c_ubyte * 16)]
-    class File(ctypes.Structure):
-        _fields_ = [('size', w.DWORD), ('path', w.LPCWSTR), ('handle', w.HANDLE), ('subject', w.LPVOID)]
-    class Data(ctypes.Structure):
-        _fields_ = [('size', w.DWORD), ('callback', w.LPVOID), ('client', w.LPVOID),
-                    ('ui', w.DWORD), ('revocation', w.DWORD), ('choice', w.DWORD),
-                    ('file', ctypes.POINTER(File)), ('action', w.DWORD), ('state', w.HANDLE),
-                    ('url', w.LPWSTR), ('flags', w.DWORD), ('context', w.DWORD), ('settings', w.LPVOID)]
-    class CertPrefix(ctypes.Structure):
-        _fields_ = [('size', w.DWORD), ('certificate', w.LPVOID)]
     trust.WinVerifyTrust.argtypes = [w.HWND, ctypes.POINTER(Guid), ctypes.POINTER(Data)]
     trust.WinVerifyTrust.restype = w.LONG
     trust.WTHelperProvDataFromStateData.argtypes = [w.HANDLE]

@@ -17,7 +17,7 @@ from unittest.mock import patch
 from guarddesk.agent import Agent
 from guarddesk import update_packages as packages
 from guarddesk import update_native
-from guarddesk.update_client import Transaction
+from guarddesk.update_client import RetryUpdate, Transaction
 from guarddesk.server_setup import secure_directory
 from test_updates import release
 from guarddesk.remote_components import REMOTE_FILES,COHORT_MANIFEST,cohort_manifest
@@ -69,7 +69,11 @@ class CohortRolloutTest(unittest.TestCase):
             return actual_guard(path,allow_current_user=True,recursive=recursive)
         guard=patch.object(update_native,'protected_tree',side_effect=owned_guard);guard.start();self.addCleanup(guard.stop)
         # These non-executable fixture bytes exercise the archive/NTFS boundary.
-        # Only the separately tested Windows publisher boundary is substituted.
+        # Simulate Windows trust evidence for this owned tree only. The actual
+        # installation gate, archive checks and directory switch still run.
+        self.evidence=dict(publisher='ok',enrollment='ok',root='ok',signature='ok',broker_signature='ok')
+        self.trust=self.enterContext(patch('guarddesk.installation_health.inspect_installation',
+                                           return_value=self.evidence))
         publisher=patch('guarddesk.installer_trust.verify_programs')
         publisher.start();self.addCleanup(publisher.stop)
         download=patch('guarddesk.update_client.download',side_effect=lambda agent,job,manifest,target:shutil.copyfile(self.archive,target))
@@ -131,6 +135,14 @@ class CohortRolloutTest(unittest.TestCase):
         self.assertEqual(self.adapter.stops,0)
         self.assertEqual(tree_hashes(self.adapter.native),self.cohorts['0.4.11'])
         self.assertEqual(json.loads(self.tx.journal.read_text(encoding='utf-8'))['failure']['stage'],'verify')
+        self.unchanged_identity_queue()
+    def test_missing_machine_publisher_leaves_old_cohort_running(self):
+        envelope,job,_=self.job()
+        self.evidence['root']='missing'
+        with self.assertRaises(RetryUpdate):self.tx.apply(envelope)
+        self.trust.assert_called_once_with(self.agent,native_image=self.adapter.native/'GuardDesk.exe')
+        self.assertEqual((self.adapter.stops,self.adapter.starts),(0,0))
+        self.assertEqual(tree_hashes(self.adapter.native),self.cohorts['0.4.11'])
         self.unchanged_identity_queue()
     def test_second_rename_failure_restores_every_old_file_and_preserves_stage(self):
         envelope,job,_=self.job();stage=self.adapter.stage(job);actual=Path.rename

@@ -101,7 +101,9 @@ static bool local_system() {
 
 static void provision_msi_publisher(const fs::path& directory) {
     const auto image = protected_location(directory, false);
-    if (signed_image(image, true) == ERROR_SUCCESS) return;
+    // Always verify both the signed MSI's pinned public certificate and the
+    // machine store, even if WinVerifyTrust can already build a valid chain.
+    signed_image(image, true);
 
     const auto enrollment = directory / L"enrollment";
     remote::check_setup_directory(enrollment);

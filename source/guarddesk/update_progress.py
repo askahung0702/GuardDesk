@@ -15,7 +15,7 @@ from .update_packages import version
 
 LIMIT=50
 MAX_CANCEL=1000
-FILTERS={'all','not_updated','pending','waiting','running','completed','failed','cancelled','expired'}
+FILTERS={'all','not_updated','pending','waiting','running','cancelling','completed','failed','cancelled','expired'}
 ACTIVE="('downloading','verifying','applying','restarting')"
 ACCOUNTS="CASE WHEN json_type(d.inventory,'$.user_accounts')='array' THEN json_extract(d.inventory,'$.user_accounts') ELSE '[]' END"
 NOT_RETIRED='NOT EXISTS (SELECT 1 FROM endpoint_purges p WHERE p.device_id=j.device_id)'
@@ -64,6 +64,8 @@ def conditions(f,now):
         if f['release_id']:clauses.append('j.release_id=:release_id');args['release_id']=f['release_id']
         state=f['state']
         if state=='waiting':clauses.append('('+waiting()+')')
+        elif state=='cancelling':
+            clauses.append("j.status='pending' AND EXISTS (SELECT 1 FROM update_cancel_requests c WHERE c.job_id=j.id)")
         elif state=='running':clauses.append(f"((j.status='pending' AND EXISTS (SELECT 1 FROM update_status s WHERE s.job_id=j.id AND s.state IN {ACTIVE} AND (j.expires>:now OR s.state IN ('applying','restarting')))) OR EXISTS (SELECT 1 FROM updater_refresh u WHERE u.job_id=j.id AND u.device_id=j.device_id AND u.state='active' AND u.expires>:now))")
         elif state=='pending':clauses.append("j.status IN ('pending','reserved') AND (j.expires>:now OR EXISTS(SELECT 1 FROM update_status s WHERE s.job_id=j.id AND s.state IN ('applying','restarting')))")
         elif state=='expired':clauses.append("j.status IN ('pending','reserved') AND j.expires<=:now AND NOT EXISTS(SELECT 1 FROM update_status s WHERE s.job_id=j.id AND s.state IN ('applying','restarting'))")
@@ -87,7 +89,9 @@ def page(db,f,now=None):
     available=db.execute(prefix+'SELECT count(*)'+source+where+' AND ('+cancellable()+')',args).fetchone()[0]
     pages=max(1,math.ceil(total/LIMIT));number=min(f['page'],pages)
     values={**args,'limit':LIMIT,'offset':(number-1)*LIMIT}
-    rows=[dict(row) for row in db.execute(prefix+'SELECT j.*,d.name,r.version,('+cancellable()+') AS can_cancel_waiting'+source+where+' ORDER BY j.created DESC,j.id DESC LIMIT :limit OFFSET :offset',values)]
+    rows=[dict(row) for row in db.execute(prefix+'SELECT j.*,d.name,r.version,'
+        '(SELECT requested FROM update_cancel_requests c WHERE c.job_id=j.id) AS cancel_requested,('
+        +cancellable()+') AS can_cancel_waiting'+source+where+' ORDER BY j.created DESC,j.id DESC LIMIT :limit OFFSET :offset',values)]
     return {'jobs':rows,'pending_devices':[],'progress':meta(f,total,number,pages,available,'jobs')}
 
 
@@ -119,21 +123,28 @@ def devices(db,f,now):
     main_received="CASE WHEN m.received>=d.last_seen AND m.version<>'' THEN m.received WHEN NULLIF(json_extract(d.inventory,'$.agent_version'),'') IS NOT NULL THEN d.last_seen ELSE COALESCE(m.received,0) END"
     native_received="CASE WHEN n.received>=COALESCE(u.received,0) AND n.version<>'' THEN n.received WHEN NULLIF(json_extract(u.body,'$.worker_version'),'') IS NOT NULL THEN u.received ELSE COALESCE(n.received,0) END"
     source=' FROM devices d LEFT JOIN update_presence m ON m.device_id=d.id AND m.role=\'main\' LEFT JOIN update_presence n ON n.device_id=d.id AND n.role=\'native\' LEFT JOIN native_usb_status u ON u.device_id=d.id'
-    clauses+=['d.revoked=0',f'(gd_update_at_least({main},:target)=0 OR gd_update_at_least({native},:target)=0)']
+    source+=' LEFT JOIN update_broker_presence b ON b.device_id=d.id'
+    # Signed MSI generations require an explicit, independent broker observation.
+    broker_gap=' OR gd_update_at_least(b.version,:target)=0' if at_least(f['target_version'],'0.4.139') else ''
+    clauses+=['d.revoked=0',f'(gd_update_at_least({main},:target)=0 OR gd_update_at_least({native},:target)=0{broker_gap})']
     where=' WHERE '+' AND '.join(clauses)
     total=db.execute(prefix+'SELECT count(*)'+source+where,args).fetchone()[0];pages=max(1,math.ceil(total/LIMIT));number=min(f['page'],pages)
     values={**args,'limit':LIMIT,'offset':(number-1)*LIMIT}
     accounts="(SELECT json_group_array(substr(value,1,200)) FROM (SELECT value FROM json_each("+ACCOUNTS+") WHERE type='text' LIMIT 32))"
     sql=prefix+f"SELECT d.id,d.name,d.department,d.group_id,d.last_seen,{accounts} AS accounts,{main} AS main_version,{native} AS native_version,{main_received} AS main_received,{native_received} AS native_received"+source+where+' ORDER BY d.name COLLATE NOCASE,d.id LIMIT :limit OFFSET :offset'
     rows=[dict(row) for row in db.execute(sql,values)]
+    from . import update_health
+    observations=update_health.observations(db,[r['id'] for r in rows])
     import json
     for row in rows:
+        row['update_health']=update_health.evaluate(observations.get(row['id']),now,f['target_version'])
         for key in ('main_version','native_version'):
             try:version(row[key])
             except (ValueError,TypeError):row[key]=''
         row['accounts']=json.loads(row['accounts']) if row['accounts'] else []
         row['accounts']=[a for a in row['accounts'][:32] if isinstance(a,str)] if isinstance(row['accounts'],list) else []
         job=db.execute("""SELECT j.id,j.status,j.expires,r.version,
+            (SELECT requested FROM update_cancel_requests c WHERE c.job_id=j.id) AS cancel_requested,
             (j.status IN ('pending','reserved') AND j.expires<=? AND NOT EXISTS
                 (SELECT 1 FROM update_status s WHERE s.job_id=j.id AND s.state IN ('applying','restarting'))) AS expired
             FROM update_jobs j JOIN update_releases r ON r.id=j.release_id WHERE j.device_id=?
@@ -161,6 +172,8 @@ def cancel_waiting(db,user,body):
         if not row:continue
         changed=db.execute("UPDATE update_jobs SET status='cancelled' WHERE id=? AND status IN ('pending','reserved')",(jid,)).rowcount
         if changed:
+            from .certificate_repairs import cancelled as close_repair
+            close_repair(db,jid,user['username'],now)
             Store.event(db,row['device_id'],'update.cancelled','warning',{'actor':user['username'],'job_id':jid,'reason':'bulk_unclaimed_waiting'})
             cancelled.append(jid)
     return {'ok':True,'job_ids':cancelled,'cancelled':len(cancelled),'skipped':len(ids)-len(cancelled)}

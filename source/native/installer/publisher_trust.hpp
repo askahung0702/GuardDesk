@@ -24,14 +24,30 @@ inline bool approved_self_signed(PCCERT_CONTEXT certificate, const BYTE (&expect
         const_cast<PCERT_CONTEXT>(certificate), 0, nullptr) != FALSE;
 }
 
+// A successful chain check alone does not prove the pinned DER is in this store.
+inline bool contains_exact(HCERTSTORE store, PCCERT_CONTEXT certificate) {
+    const auto found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, certificate, nullptr);
+    if (!found) {
+        if (GetLastError() == static_cast<DWORD>(CRYPT_E_NOT_FOUND)) return false;
+        throw std::runtime_error("cannot check approved publisher store");
+    }
+    const bool exact = found->cbCertEncoded == certificate->cbCertEncoded &&
+        std::memcmp(found->pbCertEncoded, certificate->pbCertEncoded, found->cbCertEncoded) == 0;
+    CertFreeCertificateContext(found);
+    if (!exact) throw std::runtime_error("publisher identity conflict");
+    return true;
+}
+
 template<class Verify>
 void add_missing(HCERTSTORE store, PCCERT_CONTEXT certificate, Verify verify) {
     PCCERT_CONTEXT added = nullptr;
-    if (!CertAddCertificateContextToStore(store, certificate, CERT_STORE_ADD_NEW, &added) &&
+    if (!contains_exact(store, certificate) &&
+        !CertAddCertificateContextToStore(store, certificate, CERT_STORE_ADD_NEW, &added) &&
         GetLastError() != static_cast<DWORD>(CRYPT_E_EXISTS)) {
         throw std::runtime_error("add approved publisher to LocalMachine Root");
     }
     try {
+        if (!contains_exact(store, certificate)) throw std::runtime_error("publisher missing on readback");
         verify();
     } catch (...) {
         // Only undo the entry this invocation created. A concurrent or pre-existing entry belongs to its owner.

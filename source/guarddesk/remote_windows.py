@@ -6,6 +6,7 @@ clipboard, file transfer, unattended acceptance, or screen recording.
 import base64
 import math
 import ctypes
+from ctypes import wintypes as w
 import os
 import struct
 import threading
@@ -107,6 +108,23 @@ def clarity_frame(*,_capture=None):
     finally:image.close()
 
 
+# ctypes retains POINTER target types. Share layouts only, never per-call values or handles.
+class Mouse(ctypes.Structure):
+    _fields_ = [('dx',w.LONG),('dy',w.LONG),('mouseData',w.DWORD),('dwFlags',w.DWORD),('time',w.DWORD),('dwExtraInfo',ctypes.c_size_t)]
+
+
+class Key(ctypes.Structure):
+    _fields_ = [('wVk',w.WORD),('wScan',w.WORD),('dwFlags',w.DWORD),('time',w.DWORD),('dwExtraInfo',ctypes.c_size_t)]
+
+
+class Payload(ctypes.Union):
+    _fields_ = [('mi',Mouse),('ki',Key)]
+
+
+class Event(ctypes.Structure):
+    _fields_ = [('type',w.DWORD),('data',Payload)]
+
+
 class InputFailure(OSError):
     """Scalar Windows diagnostics only; never retain key/button contents."""
     def __init__(self,code,size,accepted):
@@ -128,12 +146,6 @@ class Input:
         if not _release and self.epoch:
             current=self.epoch()
             if current!=self.held_epoch:self.keys.clear();self.buttons.clear();self.held_epoch=current
-        from ctypes import wintypes as w
-        pointer=ctypes.c_size_t
-        class Mouse(ctypes.Structure):_fields_=[('dx',w.LONG),('dy',w.LONG),('mouseData',w.DWORD),('dwFlags',w.DWORD),('time',w.DWORD),('dwExtraInfo',pointer)]
-        class Key(ctypes.Structure):_fields_=[('wVk',w.WORD),('wScan',w.WORD),('dwFlags',w.DWORD),('time',w.DWORD),('dwExtraInfo',pointer)]
-        class Payload(ctypes.Union):_fields_=[('mi',Mouse),('ki',Key)]
-        class Event(ctypes.Structure):_fields_=[('type',w.DWORD),('data',Payload)]
         api=ctypes.WinDLL('user32',use_last_error=True);api.SendInput.argtypes=[w.UINT,ctypes.POINTER(Event),ctypes.c_int];api.SendInput.restype=w.UINT
         def emit(event):
             if not guard():raise OSError('Desktop changed before native input')

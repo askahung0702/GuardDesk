@@ -107,9 +107,19 @@ test('update target scopes serialize exact IDs and original group API shape',()=
  assert.deepEqual(clean(ctx.updateTargetBody('device','p1',devices,ctx.state.groups)),{device_ids:['p1']});
  for(const [scope,id] of [['device',''],['device','r1'],['device','LAB-01'],['group:missing',''],['','a1'],['device:a1','']])assert.throws(()=>ctx.updateTargetBody(scope,id,devices,ctx.state.groups));
 });
+test('certificate management targets explicit ticket and device IDs only',()=>{
+ const records=[{device_id:'a',ticket:'',eligible:true},{device_id:'b',ticket:'t',can_approve:true,phase:'requested'},{device_id:'c',ticket:''}];
+ const targets=action=>JSON.parse(JSON.stringify(ctx.certificateTargets(records,[0,1,2],action)));
+ assert.deepEqual(targets('request'),[{device_id:'a',ticket:''}]);
+ assert.deepEqual(targets('approve'),[{device_id:'b',ticket:'t'}]);
+ assert.deepEqual(targets('cancel'),[{device_id:'b',ticket:'t'}]);
+ assert.equal(targets('recheck').length,3);
+ assert.equal(ctx.certificateExpiry({}),'未回報');
+});
 test('update HTML lists all first, groups, then separate endpoint search',()=>{
  vm.runInContext("heading=()=>'';card=(title,help,body)=>body;bundledVersionCard=()=>'';updateProgressCard=()=>''",ctx);
  const html=ctx.updatesPage();const select=html.match(/<select name="target" required>([\s\S]*?)<\/select>/)[1];
+ assert.ok(html.includes('id="certificate-management"'));
  assert.ok(select.startsWith('<option value="all">'));assert.ok(select.includes('value="group:g1"'));assert.ok(select.includes('value="device"'));
  assert.ok(!select.includes('value="device:'));assert.ok(html.includes('data-update-device hidden'));
  assert.ok(html.includes('name="device_id_query"'));assert.ok(html.includes('name="legacy_preflight_confirmed"'));
@@ -164,5 +174,82 @@ vm.runInContext(query,ctx);
 test('audit query keeps committed endpoint ID, dates, category and fifty-row paging',()=>{
  const q=new URLSearchParams(ctx.auditQuery());assert.equal(q.get('device'),'a1');assert.equal(q.get('limit'),'50');assert.equal(q.get('offset'),'50');assert.equal(q.get('category'),'documents');assert.equal(q.get('q'),'invoice');assert.equal(q.get('end_exclusive'),'1');assert.equal(q.get('start'),String(new Date('2026-11-18T00:00:00+08:00').getTime()/1000));assert.equal(new URLSearchParams(ctx.auditQuery(true)).get('offset'),'0');
 });
+{
+ const pending={id:'1'.repeat(32),device_id:'d',name:'<test-device>',version:'0.4.146',not_before:10,
+  status:'pending',expires:20,components:{native:{state:'restarting',version:'0.4.146'},main:{state:'queued'}},
+  delivery:{code:'awaiting_result',message:'等候補報'}};
+ const btn=new Field(),confirmBtn=new Field(),calls=[],notes=[];
+ let closed=false,refreshed=false,dialogText='';
+ btn.dataset={updateCancel:pending.id,switching:'true'};
+ const controls={'#update-cancel-confirm':confirmBtn,'#dialog':{close(){closed=true;}}};
+ const ui=vm.createContext({date:String,esc:vm.runInContext('esc',ctx),card:(title,help,body)=>body,state:{groups:[]},
+  document:{querySelector:s=>controls[s]||null,querySelectorAll:s=>s==='[data-update-cancel]'?[btn]:[]},
+  $:s=>controls[s]||null,dialog:(title,html)=>dialogText=title+html,toast:m=>notes.push(m),
+  refresh:async()=>{refreshed=true;},api:async(url,body)=>{calls.push([url,body]);return {deferred:true,message:'已登記取消'};},pending});
+ vm.runInContext(fs.readFileSync(path.join(folder,'updates_ui.js'),'utf8'),ui);
+ vm.runInContext("updatesData={jobs:[pending],releases:[]}",ui);
+ test('partial contact separates notification wait from heartbeat and escapes diagnostics',()=>{
+  const h={main_received:10,native_received:22,connection_hint:'等候心跳 <unsafe>',issues:['stale']};
+  const html=ui.updateDelivery({...pending,update_health:h});
+  assert.ok(html.includes('部分連線')&&html.includes('一般心跳 10')&&html.includes('原生 USB 22'));
+  assert.ok(!html.includes('未連線')&&!html.includes('<unsafe>'));
+  const detail=vm.createContext({esc:ui.esc,date:String,kinds:{},document:{addEventListener(){}}});
+  vm.runInContext(fs.readFileSync(path.join(folder,'management.js'),'utf8'),detail);
+  const panel=detail.installationPanel({id:'d',last_contact:30,update_health:h});
+  assert.ok(panel.includes('其他元件最近聯繫於 30')&&!panel.includes('<unsafe>'));
+ });
+ test('retry previews only a failed single target without reusing old overrides',()=>{
+  vm.runInContext("updatesData.releases=[{id:'r'}]",ui);
+  const failed={...pending,status:'failed',release_id:'r',components:{native:{state:'rolled_back'}}};
+  assert.ok(ui.updateJobRow(failed).includes('重新預覽此端點'));
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.retryPreview(failed))),{device_ids:['d'],release_id:'r',allow_downgrade:false,legacy_preflight_confirmed:false});
+  for(const change of [{status:'pending'},{status:'cancelled'},{cancel_requested:21},{release_id:'old'},{allow_downgrade:1}]){
+   assert.equal(ui.retryPreview({...failed,...change}),null);
+  }
+ });
+ test('expired restarting job offers deferred cancellation only, queued job still offers immediate cancellation',()=>{
+  const html=ui.updateProgressCard();
+  assert.ok(html.includes('value="cancelling"')&&html.includes('data-switching="true">登記取消'));
+  assert.ok(!html.includes('data-update-notify')&&!html.includes('<td>已過期'));
+  const queued={...pending,expires:Date.now()/1000+60,components:{native:{state:'queued'},main:{state:'queued'}}};
+  assert.ok(ui.updateJobRow(queued).includes('data-switching="false">取消工作'));
+  assert.ok(!ui.updateJobRow({...queued,expires:1}).includes('data-update-cancel'));
+ });
+ ui.bindUpdates();
+ await btn.fire('click');
+ test('dialog explains the scope and escapes the target before explicit confirmation',()=>{
+  assert.ok(dialogText.includes('確認登記取消')&&!dialogText.includes('<test-device>'));
+  assert.ok(dialogText.includes('只停止這筆工作')&&dialogText.includes('0.4.146'));
+  assert.equal(calls.length,0);
+ });
+ await confirmBtn.onclick();
+ test('confirmation sends one scoped cancellation and refreshes the job',()=>{
+  assert.deepEqual(clean(calls),[['/api/updates/cancel',{job_id:pending.id,defer_if_switching:true}]]);
+  assert.ok(closed&&refreshed&&confirmBtn.disabled);assert.equal(notes[0],'已登記取消');
+ });
+ test('registered job keeps diagnosis and real component results, without a duplicate action',()=>{
+  const j={...pending,cancel_requested:22,delivery:{message:'更新交易復原未完成'}};
+  const html=ui.updateJobRow(j);
+  assert.ok(html.includes('已登記取消，等待安全結束')&&html.includes('取消登記時間 22')&&html.includes('更新交易復原未完成'));
+  assert.ok(!html.includes('data-update-cancel')&&!html.includes('data-update-notify'));
+  assert.ok(html.includes('已停止後續派送')&&html.includes('重新啟動與健康檢查'));
+  const resolved=ui.updateJobRow({...j,status:'cancelled',components:{...j.components,native:{state:'healthy'}}});
+  assert.ok(resolved.includes('已取消後續派送')&&resolved.includes('已確認版本運作'));
+  assert.ok(ui.updateJobRow({...j,status:'failed',components:{...j.components,native:{state:'rolled_back'}}}).includes('已回復舊版'));
+ });
+ const retryButton=new Field();
+ retryButton.dataset={updateRecheck:pending.id};
+ ui.document.querySelectorAll=s=>s==='[data-update-recheck]'?[retryButton]:[];
+ vm.runInContext("updatesData.jobs=[{...pending,status:'failed',release_id:'r'}];showUpdateDispatch=p=>{globalThis.preview=p;}",ui);
+ const previousCount=calls.length;
+ ui.bindUpdates();
+ await retryButton.fire('click');
+ test('clicking recheck requests exactly one preview and creates no job',()=>{
+  assert.equal(calls.length,previousCount+1);
+  assert.equal(calls.at(-1)[0],'/api/updates/jobs/preview');
+  assert.deepEqual(clean(calls.at(-1)[1]),{device_ids:['d'],release_id:'r',allow_downgrade:false,legacy_preflight_confirmed:false});
+  assert.ok(ui.preview&&!retryButton.disabled);
+ });
+}
 console.log(JSON.stringify({passed:tests,center_started:false,network_calls:0,api_calls_are_owned_stubs:true,native_browser_validation:false}));
 })().catch(error=>{console.error(error);process.exitCode=1;});

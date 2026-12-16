@@ -1055,6 +1055,16 @@ class Handler(BaseHTTPRequestHandler):
             if method=='POST' and path=='/api/software/close-review':return software.close_review(db,user,body),headers,mime
         if path.startswith('/api/updates'):
             if user['role']!='admin':raise APIError(403,'僅 MIS 管理員可管理 Agent 更新')
+            if path=='/api/updates/certificates':
+                from . import certificate_repairs
+                if self.server.endpoint_source is not None:
+                    raise APIError(409,'獨立遠端試用不提供憑證維護')
+                headers['Cache-Control']='no-store'
+                if method=='GET':
+                    return certificate_repairs.catalog(db,parse_qs(urlsplit(self.path).query)),headers,mime
+                if method=='POST':
+                    return certificate_repairs.perform(db,user,body),headers,mime
+                raise APIError(405,'不支援的憑證管理操作')
             if self.server.endpoint_source is not None and method=='POST' and path in ('/api/updates/jobs','/api/updates/jobs/preview','/api/updates/notify','/api/updates/bundled/prepare'):
                 raise APIError(409,'獨立遠端測試中心僅提供指定安裝包，尚未開放集中更新')
             if method=='GET' and path=='/api/updates':return updates.catalog(db,self.server.update_signals,self.server.bundled_release.snapshot(),parse_qs(urlsplit(self.path).query),self.server.store),headers,mime
@@ -1122,6 +1132,8 @@ class Handler(BaseHTTPRequestHandler):
             if not row:raise APIError(404,'找不到端點')
             device=dict(row);device['inventory']=json.loads(device['inventory'])
             fleet.set_health(device,time.time())
+            from . import update_health
+            device['update_health']=update_health.evaluate(update_health.observations(db,[device_id]).get(device_id),time.time())
             plane=management.ControlPlane(db);effective=plane.bundle(device)
             device['native_usb']=native_usb.snapshot(db,device['id'],effective['body']['usb_mode'])
             ext=db.execute('SELECT body,received FROM extended_status WHERE device_id=?',(device['id'],)).fetchone()

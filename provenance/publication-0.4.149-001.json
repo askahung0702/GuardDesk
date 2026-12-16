@@ -1,0 +1,50 @@
+{
+  "format": 1,
+  "snapshot": "sanitized_public_source",
+  "prepared_on": "2026-12-16",
+  "reference_version": "0.4.149/001",
+  "upstream_source_revision": 1853,
+  "source_files_verified": 871,
+  "public_binary_release": false,
+  "public_bytes_equal_internal_release": false,
+  "private_operational_history_distributed": false,
+  "source_tests": {
+    "full": {
+      "run": 911,
+      "passed": 910,
+      "skipped": 1,
+      "skip_details": [
+        {
+          "test": "test_mis_native_media.ModuleLifetimePinsTest.test_real_cached_module_cannot_rename_after_session_close",
+          "reason": "owned native cohort fixture unavailable"
+        }
+      ],
+      "source_input_sha256": "d1c73e6e5e9dfcbc6faf4a3244af99d50ed14306b8e7e3f541ee87d9fbc85870"
+    },
+    "isolated_rerun": {
+      "run": 1,
+      "passed": 1,
+      "skipped": 0,
+      "test": "test_mis_native_media.ModuleLifetimePinsTest.test_real_cached_module_cannot_rename_after_session_close",
+      "fixture": "Verified upstream MIS module and matching manifest, temporary offline fixture only. Public binaries were not built or distributed."
+    }
+  },
+  "development_tool_tests": {
+    "initial": {
+      "run": 87,
+      "passed": 79,
+      "skipped": 8,
+      "reason": "Prepared WiX tool absent in public checkout"
+    },
+    "rerun": {
+      "run": 87,
+      "passed": 87,
+      "skipped": 0,
+      "fixture": "Existing offline WiX tool, removed after test"
+    }
+  },
+  "public_changed_text_reviewed_for_internal_identifiers_and_credential_patterns": true,
+  "local_center_started": false,
+  "Agent_installed": false,
+  "field_deployed": false
+}

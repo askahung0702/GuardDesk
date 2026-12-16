@@ -70,19 +70,24 @@ class WindowsControls:
 
     def apply_usb(self,mode):
         import winreg
+        from . import usb_records
         backup=self.directory/'usb-original.json'
         managed=self.directory/'usb-managed.json'
+        previous,owned=usb_records.inspect(self.directory)
         current={}
-        for name in ('Deny_Read','Deny_Write'):
+        for name in usb_records.KEYS:
             try:
                 with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,USB_KEY) as key:
                     value,kind=winreg.QueryValueEx(key,name);current[name]={'value':value,'kind':kind}
             except FileNotFoundError:current[name]=None
-        if managed.exists() and current!=json.loads(managed.read_text(encoding='utf-8')):
+        # An interrupted first write may leave just the original. It is safe to
+        # resume only if the registry still matches that exact baseline.
+        expected=owned if owned is not None else previous
+        if expected is not None and current!=expected:
             raise OSError('USB policy changed outside GuardDesk; preserve company policy and review conflict')
-        if not backup.exists():
-            backup.write_text(canonical(current),encoding='utf-8')
-        previous=json.loads(backup.read_text(encoding='utf-8'))
+        if previous is None:
+            usb_records.publish(backup,current)
+            previous=current
         desired={'Deny_Read':int(mode=='block'),'Deny_Write':int(mode in ('block','read_only'))}
         with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE,USB_KEY,0,winreg.KEY_SET_VALUE|winreg.KEY_QUERY_VALUE) as key:
             for name,value in desired.items():
@@ -103,7 +108,8 @@ class WindowsControls:
                 try:
                     value,kind=winreg.QueryValueEx(key,name);actual[name]=value;managed_state[name]={'value':value,'kind':kind}
                 except FileNotFoundError:actual[name]=None;managed_state[name]=None
-        managed.write_text(canonical(managed_state),encoding='utf-8')
+        if owned!=managed_state:
+            usb_records.publish(managed,managed_state)
         return {'status':'configured_replug_required','mode':mode,'registry':actual,'scope':'machine_removable_disks'}
 
     def apply(self,policy):
@@ -139,7 +145,7 @@ class WindowsControls:
         if not is_admin():raise PermissionError('需要系統管理員權限')
         if not self.installed:return {'status':'not_installed'}
         report=powershell('Restore',{'state_dir':str(self.directory)},timeout=600)
-        if (self.directory/'usb-original.json').exists():self.apply_usb('allow')
+        if (self.directory/'usb-original.json').exists() or (self.directory/'usb-managed.json').exists():self.apply_usb('allow')
         if report.get('conflicts'):return report
         self.manifest.unlink()
         stamp='.restored-'+str(time.time_ns())

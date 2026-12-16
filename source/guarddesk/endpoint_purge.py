@@ -38,7 +38,7 @@ def install(db):
     # Serialize with every writer, including a request authenticated before
     # revocation and configuration saved while an earlier phase was running.
     # These schema-only guards do not scan old event or metadata rows.
-    guarded={t:'device_id' for t in ('update_jobs','update_presence','update_diagnostics','updater_refresh',
+    guarded={t:'device_id' for t in ('certificate_repairs','update_jobs','update_presence','update_diagnostics','updater_refresh',
         'native_usb_status','extended_status','endpoint_removals','remote_grants','remote_presence','remote_readiness',
         'remote_capabilities','remote_admin_grants','remote_sessions','custom_status','custom_action_leases','custom_executions','audit_daily')}
     guarded['devices']='id'
@@ -289,6 +289,7 @@ def relation_batch(db,job):
     # Append: existing persisted purge cursors must retain their table positions.
     tables += [('endpoint_file_removals','device_id=?')]
     tables += [('software_jobs','device_id=?'),('software_presence','device_id=?')]
+    tables += [('certificate_repairs','device_id=?')]
     position=job['cursor']
     if position>=len(tables):return False
     table,where=tables[position]

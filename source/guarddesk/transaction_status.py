@@ -5,6 +5,7 @@ corruption, not an attacker who can write that directory. Recovery journals stay
 unchanged so an older broker can still recover/roll back the same transaction.
 """
 from collections import OrderedDict
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -55,6 +56,59 @@ def _unique(pairs):
         if key in result:raise ValueError('Duplicate control key')
         result[key]=value
     return result
+
+
+def _bounded_record(path,limit):
+    with packages.plain(path).open('rb') as stream:raw=stream.read(limit+1)
+    if len(raw)>limit:raise ValueError('Oversize journal')
+    record=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique)
+    if not isinstance(record,dict):raise ValueError('Invalid journal')
+    return record
+
+
+@lru_cache(maxsize=8)
+def _session_failure(path,device,version,pinned,identity):
+    """Cache only the verdict for immutable file identities, never manifests."""
+    try:
+        state=_bounded_record(path,600*1024)
+        if (state.get('phase')!='failed' or state.get('reported') is not True or
+                any(k in state for k in ('backup','rollback_failure','old_install'))):return False
+        failure=state['failure']
+        if not isinstance(failure,dict) or failure.get('winerror') in (225,226,1260):return False
+        if path.name=='updater-refresh.json':
+            # Historical evidence only. This cannot issue or renew a lease.
+            lease=packages.verify(state['before_stop_lease'],pinned)
+            return (failure.get('stage')=='preflight' and 'started' not in state and
+                    lease['operation']=='refresh_guarddesk_updater' and lease['device_id']==device and
+                    lease['job_id']==state['job_id'] and lease['id']==state['lease_id'] and
+                    lease['version']==state['target']==version and
+                    packages.version(state['old_version'])<packages.version(version))
+        job=state['job']
+        if (state['old_version']!=version or state['version']!=version or
+                job['device_id']!=device or job.get('transfer_role','native')!='native' or
+                not re.fullmatch('[0-9a-f]{32}',job['id']) or
+                failure.get('stage') not in ('preflight','download','archive_verify','capacity',
+                                            'extract','verify','authorize','probe')):return False
+        witness=_bounded_record(path.with_name('last-update-failure-native.json'),4096)
+        manifest=packages.validate_manifest(packages.verify(job['release'],pinned))
+        return (job['release_id']==manifest['sha256'] and witness['job_id']==job['id'] and
+                witness['target']==state['target']==manifest['version'] and witness['failure']==failure)
+    except (ValueError,KeyError,TypeError,RecursionError):
+        return False
+
+
+def session_can_resume(path,config):
+    """Only for the existing user helper. Never grants installer or update authority."""
+    from . import __version__
+    device=config.get('device_id')
+    pinned=config.get('update_key')
+    if not (isinstance(device,str) and device and isinstance(pinned,str) and pinned):return False
+    files=[path,control_path(path)]
+    if path.name=='transaction-native.json':files.append(path.with_name('last-update-failure-native.json'))
+    before=tuple(tuple(fingerprint(p) or ()) for p in files)
+    if not before[0] or read_phase(path)!='failed':return False
+    allowed=_session_failure(path,device,__version__,pinned,before)
+    return allowed and before==tuple(tuple(fingerprint(p) or ()) for p in files)
 
 
 def _control(path, phase, source, state):

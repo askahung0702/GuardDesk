@@ -337,6 +337,31 @@ class MachineAgentTest(MachineFixture):
 
 
 class SupervisorTest(MachineFixture):
+    def test_update_requires_current_center_receipt_even_after_poll(self):
+        from guarddesk import __version__
+        supervisor,_=self.supervisor()
+        supervisor.states=self.states
+        supervisor.router=self.router
+        self.agent.call=Mock(return_value={'job':{'pending':True}})
+        body={'inventory':{'agent_version':__version__}}
+        self.router.online_call=Mock(side_effect=ConnectionError('lost'))
+        with self.assertRaises(ConnectionError):self.dispatch('/api/agent/heartbeat',body)
+        supervisor.report_main_update()
+        self.agent.call.assert_not_called()
+        self.router.online_call=Mock(return_value={'server_time':123,'policy':{'version':1,'body':DEFAULT_POLICY}})
+        self.dispatch('/api/agent/heartbeat',body)
+        job=({'id':'a'*32},{'version':__version__})
+        with patch('guarddesk.update_client.validate_job',return_value=job):
+            supervisor.report_main_update()
+            self.assertEqual(self.agent.call.call_args.args[1]['state'],'healthy')
+            def changed(path,payload):
+                self.states[1]['logon']+=1
+                return {'job':{'pending':True}}
+            self.agent.call.reset_mock()
+            self.agent.call.side_effect=changed
+            supervisor.report_main_update()
+            self.assertEqual(self.agent.call.call_count,1)
+
     def test_channel_repair_reuses_router_and_escalates_repeated_failure(self):
         from guarddesk.machine_agent import MachineChannelUnavailable
         supervisor,platform=self.supervisor()

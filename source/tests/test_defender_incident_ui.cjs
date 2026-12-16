@@ -75,8 +75,10 @@ ctx.api = async url => {
   assert.ok(url.startsWith('/api/fleet?'));
   const query = new URLSearchParams(url.split('?')[1]);
   fleetRequests.push(query.get('health'));
-  return {items:data.filter(d => !d.revoked && d.availability===query.get('health')),
-    total:1, has_more:false};
+  const health = query.get('health');
+  const items = data.filter(d => !d.revoked && (health==='review'?d.update_health?.review:
+    health==='unverified'?!d.update_health?.verified:d.availability===health));
+  return {items, total:items.length, has_more:false};
 };
 async function main() {
   for (const [health, label] of [['quarantined','隔離於'], ['restored_pending','還原於']]) {
@@ -129,6 +131,37 @@ async function main() {
   for(const listener of clicks) await listener({target:button});
   assert.match(nodes.get('#dialog-content').innerHTML, /Defender 還原時間/);
   assert.doesNotMatch(nodes.get('#dialog-content').innerHTML, /中心確認恢復時間/);
-  console.log('Defender status summary, paged fleet, filters and endpoint details passed offline.');
+  const legacy = {main:'0.4.145',native:'0.4.145',broker:'0.4.126',broker_received:at,
+    native_received:at,review:true,verified:false,issues:['old_broker','legacy','trust_unknown']};
+  data[3].update_health=legacy;
+  run("fleetHealth='review'");
+  await ctx.loadFleet();
+  assert.match(ctx.devices(), /更新與信任需 MIS 檢查/);
+  assert.match(ctx.devices(), /更新器版本落後/);
+  assert.equal(run('selectedFleet().length'), 1);
+  html=await detail('old');
+  for(const label of ['0.4.126','0.4.145','未確認','請勿強制覆寫','重查中心最新回報'])
+    assert.ok(html.includes(label),label);
+  assert.doesNotMatch(html,/電腦根憑證庫缺少公司憑證/);
+  const item={status:'completed',verified:false,update_health:legacy};
+  assert.match(ctx.updaterCell(item),/尚未確認整機符合此版/);
+  assert.doesNotMatch(ctx.updaterCell(item),/目前驗收通過/);
+  data[3].update_health={...legacy,checks:{root:'missing'},issues:['root']};
+  assert.match(await detail('old'),/公司核准的互動式 MSI/);
+  data[3].update_health.issues.push('quarantined');
+  html=await detail('old');
+  assert.match(html,/暫停派送並交資安審查/);
+  assert.doesNotMatch(html,/互動式 MSI/);
+  for(const [issue,label] of [['usb_invalid','USB 原始備份'],['usb_unreadable','讀取權限'],['native_silent','預約會保留']]){
+    data[3].update_health={...legacy,issues:[issue]};
+    assert.ok((await detail('old')).includes(label),issue);
+  }
+  data[3].update_health={...legacy,broker:'0.4.145',review:false,verified:true,issues:[]};
+  assert.match(ctx.updaterCell({...item,verified:true,update_health:data[3].update_health}),/目前驗收通過/);
+  run("fleetHealth='unverified'");
+  await ctx.loadFleet();
+  assert.doesNotMatch(ctx.devices(),/Endpoint old/);
+  assert.equal(run('selectedFleet().length'),4);
+  console.log('Defender incidents, installation health, job verification and fleet filters passed offline.');
 }
 main().catch(error => { console.error(error); process.exitCode=1; });

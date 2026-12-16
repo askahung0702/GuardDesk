@@ -185,7 +185,10 @@ class BrowserHistoryTest(unittest.TestCase):
             visit(other, 3, 'https://other.example.test/', occurred=second+.5)
             with patch('guarddesk.browser_history.discover_profiles', return_value=([('chrome','Profile 2',other)],False)):
                 BrowserHistory(self.agent).poll()
-            self.assertIn(original, {e['event_id'] for e in self.events()})
+            # Receipt is now consulted before local persistence, not just before HTTP.
+            self.assertNotIn(original, {e['event_id'] for e in self.events()})
+            self.assertEqual(len(self.events()), 2)
+            self.assertEqual(self.agent.feature_status['browser_history']['profiles'][0]['queued'], 2)
             self.agent.flush()
         self.assertEqual([len(batch) for batch in batches], [1, 2])
         # A separate endpoint can have the same Windows account and browser history.
@@ -203,6 +206,34 @@ class BrowserHistoryTest(unittest.TestCase):
             other_agent.flush()
         self.assertEqual(len(batches[-1]), 1)
         self.assertNotEqual(batches[-1][0], original)
+
+    def test_acknowledged_replay_does_not_requeue_but_matching_url_can_be_revisited(self):
+        self.collector.poll()
+        when = time.time()+1
+        visit(self.history, 1, occurred=when)
+        self.collector.poll()
+        first = self.events()[0]['event_id']
+        with patch.object(self.agent, 'call', return_value={'accepted':[first]}):
+            self.agent.flush()
+        with self.agent.db() as db:
+            db.execute("DELETE FROM state WHERE key GLOB 'browser_history:*'")
+        visit(self.history, 2, occurred=when)
+        self.collector.poll()
+        self.assertEqual([e['details']['visit_id'] for e in self.events()], [2])
+        with self.agent.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM outbox_priority').fetchone()[0], 1)
+            db.execute("DELETE FROM state WHERE key GLOB 'browser_history:*'")
+            db.execute("UPDATE upload_receipts SET acknowledged=0")
+        self.collector.poll()
+        self.assertEqual({e['details']['visit_id'] for e in self.events()}, {1,2})
+
+    def test_unchanged_browser_cursor_is_not_written_again(self):
+        self.collector.poll()
+        with self.agent.db() as db:
+            db.execute("CREATE TRIGGER reject_idle_write BEFORE INSERT ON state WHEN NEW.key GLOB 'browser_history:*' "
+                       "BEGIN SELECT RAISE(ABORT,'duplicate write'); END")
+        self.collector.poll()
+        self.assertEqual(self.agent.feature_status['browser_history']['status'], 'collecting')
 
     def test_new_visits_repeat_restart_redaction_and_read_only(self):
         visit(self.history, 1, occurred=time.time()-600)

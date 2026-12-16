@@ -26,6 +26,68 @@ class EventUploadTest(unittest.TestCase):
         self.batches.append(events)
         return {'accepted': [e['event_id'] for e in events]}
 
+    def test_visit_lookup_only_accepts_fresh_same_device_receipts(self):
+        visits = {'one':None, 'two':None, 'three':None, 'four':None, 'five':'five'}
+        now = event_upload.RECEIPT_SECONDS + 100
+        with self.agent.db() as db, patch('time.time',return_value=now):
+            db.executemany('INSERT INTO upload_receipts VALUES (?,?,?)', [
+                (canonical(['device-a','id:one']),'one',None),
+                (canonical(['device-a','id:two']),'two',now+1),
+                (canonical(['device-a','id:three']),'three',99),
+                (canonical(['device-a','id:four']),'four',100),
+                (canonical(['device-a','obs:five']),'legacy-wire',now)])
+            self.assertEqual(event_upload.confirmed_visits(db,'device-a',visits),{'four','five'})
+            self.assertEqual(event_upload.confirmed_visits(db,'device-b',visits),set())
+            self.assertEqual(event_upload.confirmed_visits(db,None,visits),set())
+            self.assertEqual(event_upload.confirmed_visits(db,'device-a',{}),set())
+
+    def test_receipt_ack_updates_aliases_once_and_refreshes_expired_mapping(self):
+        with self.agent.db() as db, patch('time.time',return_value=100):
+            db.executemany('INSERT INTO upload_receipts VALUES (?,?,?)',
+                           [('main','wire',None),('alias','wire',None),('old','prior',1)])
+            before = db.total_changes
+            event_upload.confirm(db,{'main':'wire','old':'wire','failed':'other'}, {'wire'})
+            self.assertEqual(db.total_changes-before,3)
+            self.assertEqual(db.execute('SELECT * FROM upload_receipts ORDER BY observation').fetchall(),
+                             [('alias','wire',100),('main','wire',100),('old','wire',100)])
+
+    def test_idle_windows_polls_do_not_rewrite_progress_and_reset_still_alerts(self):
+        from guarddesk.windows_events import AppLockerCollector, SecurityCollector
+        from unittest.mock import Mock
+        source = Mock()
+        source.bounds.return_value = (1, 10)
+        source.after.return_value = []
+        security = SecurityCollector(self.agent,source)
+        applocker = AppLockerCollector(self.agent)
+        with patch('guarddesk.windows_events.EventLog', return_value=source) as factory:
+            security.poll({}); applocker.poll()
+            with self.agent.db() as db:
+                db.execute("CREATE TRIGGER reject_idle_cursor BEFORE INSERT ON state WHEN NEW.key='security_cursor' "
+                           "OR NEW.key GLOB 'applocker_cursor_*' BEGIN SELECT RAISE(ABORT,'repeat cursor'); END")
+            security.poll({}); applocker.poll()
+            self.assertEqual(factory.call_count, 2)
+            with self.agent.db() as db:
+                db.execute("DROP TRIGGER reject_idle_cursor")
+            source.bounds.return_value = (1, 2)
+            security.poll({}); applocker.poll()
+        with self.agent.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM state WHERE key LIKE '%cursor%' AND value='2'").fetchone()[0],3)
+        with patch.object(self.agent,'call',self.accept):
+            self.assertEqual(self.agent.flush()['sent'], 3)
+        self.assertCountEqual([e['severity'] for e in self.batches[0]], ['critical','warning','warning'])
+
+    def test_zero_loss_batch_avoids_redundant_state_writes(self):
+        from guarddesk.document_queue import CandidateQueue
+        q = CandidateQueue(self.agent)
+        q.initialize()
+        with self.agent.db() as db:
+            db.execute("CREATE TRIGGER reject_zero BEFORE INSERT ON state WHEN NEW.key IN "
+                       "('document_copy_overflow','document_trace_loss') AND NEW.value='0' "
+                       "BEGIN SELECT RAISE(ABORT,'redundant counters'); END")
+        q.add({'path':'sample.txt'}, 30, 'file.opened')
+        self.assertEqual(q.flush()['pending_document_events'], 1)
+        self.assertEqual(self.agent.queue_status()['pending'], 1)
+
     def write(self, eid, when=30, **fields):
         evidence = dict(source='windows_etw_file_io', aggregation='completed_write_burst',
                         path='sample.txt', native_open_id=1, process_id=123,

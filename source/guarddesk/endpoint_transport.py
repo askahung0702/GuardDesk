@@ -1,4 +1,5 @@
 """Endpoint enrollment and bounded TLS transport, without collectors or center DB."""
+import http.client
 import json
 import os
 import socket
@@ -80,6 +81,10 @@ def request(server, path, body, token=None, ca=None, opener=None,timeout=10):
         raise network_error(exc.reason) from None
     except (TimeoutError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError) as exc:
         raise network_error(exc) from None
+    except http.client.HTTPException:
+        # A truncated chunk or broken status line must reach the existing
+        # heartbeat backoff as an invalid response, without leaking raw bytes.
+        raise CenterTransportError('invalid_reply') from None
 
 
 def private_write(path, value):

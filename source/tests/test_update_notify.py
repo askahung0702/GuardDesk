@@ -106,6 +106,17 @@ class UpdateNotifyTest(unittest.TestCase):
 
 
 class UpdateNotifyPureTest(unittest.TestCase):
+    def test_interrupted_wait_keeps_next_poll_alive(self):
+        import http.client
+        from unittest.mock import Mock
+        agent,stop=Mock(),Mock()
+        stop.is_set.return_value=False
+        agent.call.side_effect=[None,http.client.IncompleteRead(b'x'),{'cursor':'a'*16+':2'}]
+        waiter=Waiter('native')
+        for _ in range(3):waiter.wait(agent,stop)
+        self.assertEqual([c.args for c in stop.wait.call_args_list],[(5,),(5,)])
+        self.assertEqual(waiter.cursor,'a'*16+':2')
+
     def test_local_check_requires_admin_and_never_starts_a_transaction(self):
         from guarddesk.update_native import check_installed
         from pathlib import Path
